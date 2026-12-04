@@ -1,0 +1,246 @@
+# WhatMessage
+
+[![CI](https://github.com/HalloTheEngineer/WhatMessage/actions/workflows/ci.yml/badge.svg)](https://github.com/HalloTheEngineer/WhatMessage/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Relay incoming WhatsApp messages to your KDE desktop notifications.
+
+WhatMessage is a small Go service that links to WhatsApp as a companion device
+using [whatsmeow](https://github.com/tulir/whatsmeow). It runs as a **systemd
+user service**, posts each incoming message to the KDE notification server over
+D-Bus, and supports:
+
+- native KDE notifications with sender/group names
+- profile pictures as notification icons
+- click-to-open in WhatsApp Web
+- inline reply directly from the notification
+- group chats, media labels, quoted-message previews
+- muted chats and configurable ignore lists
+- persistent WhatsApp session (no re-scan after a reboot)
+
+There is no Docker component: the service talks to your session bus directly.
+
+## Requirements
+
+- Linux with KDE Plasma (inline replies require Plasma 5.18+; tested on 6.8)
+- Go 1.26 or newer
+- `gcc` (the SQLite driver uses cgo)
+- A phone with WhatsApp
+
+## Install
+
+```bash
+git clone https://github.com/HalloTheEngineer/WhatMessage.git
+cd WhatMessage
+./scripts/install.sh
+```
+
+The installer builds `~/.local/bin/whatmessage`, installs the user unit, enables
+it, and starts it. Show the pairing QR code with:
+
+```bash
+journalctl --user -u whatmessage -o cat -f
+```
+
+Scan it from **WhatsApp → Settings → Linked devices → Link a device**.
+
+### Pair with a code instead of a QR code
+
+Edit `~/.config/whatmessage/config.json`:
+
+```json
+{
+  "pairingPhone": "491701234567"
+}
+```
+
+Use the full international number without `+` or a leading zero. Then:
+
+```bash
+systemctl --user restart whatmessage
+journalctl --user -u whatmessage -o cat -f
+```
+
+You can also set `WHATSAPP_PHONE=491701234567` in the environment before starting.
+WhatsApp will show an 8-character code to enter on your phone.
+
+## Commands
+
+```bash
+whatmessage run                 # run the relay (used by systemd)
+whatmessage test-notify         # post a test notification
+whatmessage test-notify --dry-run
+whatmessage logout              # unlink this device from WhatsApp
+whatmessage version
+```
+
+`whatmessage` lives in `~/.local/bin`, which may not be on `PATH`; use the full
+path if necessary.
+
+## Configuration
+
+The config is created on first run at `~/.config/whatmessage/config.json`.
+Override it with `WHATMESSAGE_CONFIG=/path/to/config.json`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `notifications.showGroups` | `true` | Notify for group chats. |
+| `notifications.ignoreMuted` | `true` | Skip chats muted in WhatsApp. |
+| `notifications.maxAgeMinutes` | `5` | Ignore messages older than this; `0` disables the limit. |
+| `notifications.maxBodyChars` | `300` | Maximum notification body length (20–4000). |
+| `notifications.avatars` | `true` | Use profile pictures as notification icons. |
+| `notifications.inlineReply` | `true` | Show KDE's inline reply action. |
+| `notifications.clickToOpen` | `true` | Clicking the notification opens the chat. |
+| `notifications.urgency` | `"normal"` | `low`, `normal` or `critical`. |
+| `pairingPhone` | `""` | Pair with a code using this international number. |
+| `ignoreJids` | `[]` | Skip these chats, e.g. `"1234567890"` or `"1234567890-123456@g.us"`. |
+| `openCommand` | `"auto"` | Opener command. `auto` tries `xdg-open`, `kde-open6`, `kde-open`, then `gio open`. |
+| `logLevel` | `"info"` | `debug`, `info`, `warn` or `error`. |
+| `startupSyncTimeoutSeconds` | `3` | Buffer notifications briefly after connecting so mute state is loaded. |
+
+Message bodies are never written to the journal. Only chat names, counts and
+errors are logged.
+
+## How it works
+
+```
+WhatsApp phone
+      │  multi-device protocol
+      ▼
+whatsmeow (Go, in-process)
+      │
+      ├─ messages.upsert ──▶ filters, mute check, name/avatar lookup
+      │
+      ├─ org.freedesktop.Notifications.Notify
+      │       • summary = sender or group name
+      │       • body = text or media label
+      │       • icon = profile picture
+      │       • actions = Open / Reply
+      │
+      └─ ActionInvoked / NotificationReplied
+              • click → https://wa.me/<number> or WhatsApp Web
+              • reply → whatsmeow SendMessage
+```
+
+The service is passive by default: it does **not** mark messages as read or send
+read receipts. Replying from the notification sends a new WhatsApp message.
+
+### Files
+
+| Path | Purpose |
+| --- | --- |
+| `~/.config/whatmessage/config.json` | Configuration |
+| `~/.local/share/whatmessage/store.db` | WhatsApp session and app state |
+| `~/.cache/whatmessage/whatsapp.png` | Bundled fallback icon |
+| `~/.cache/whatmessage/avatars/` | Cached profile pictures (7 days) |
+| `~/.config/systemd/user/whatmessage.service` | systemd user unit |
+
+Session data is private (`0600` files, `0700` directories). Do not share
+`store.db`: it contains the keys that authenticate your linked device.
+
+## Troubleshooting
+
+### No notifications appear
+
+```bash
+systemctl --user status whatmessage
+journalctl --user -u whatmessage -e
+whatmessage test-notify
+```
+
+Make sure the notification server is reachable:
+
+```bash
+gdbus call --session --dest org.freedesktop.Notifications \
+  --object-path /org/freedesktop/Notifications \
+  --method org.freedesktop.Notifications.GetServerInformation
+```
+
+If the service cannot see your session bus, check:
+
+```bash
+systemctl --user show-environment | grep DBUS
+```
+
+The unit sets `DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus` itself.
+
+### Clicking does not open a chat
+
+The installer imports `DISPLAY`/`WAYLAND_DISPLAY` into the systemd user manager.
+If you started the service before KDE was ready, restart it:
+
+```bash
+systemctl --user restart whatmessage
+```
+
+Direct chats open `https://wa.me/<number>`; groups open WhatsApp Web. If
+WhatsApp Desktop is installed later, set `openCommand` to a custom command such
+as `"whatsapp-desktop"` or leave it on `auto` and install a `whatsapp://`
+handler.
+
+### Inline reply is missing
+
+Plasma exposes inline replies only when the notification supports the
+`inline-reply` capability. Check with `test-notify`. Older notifications from
+before a service restart cannot be replied to because the chat mapping is kept
+in memory; new notifications work.
+
+### Muted chats still notify
+
+Mute state is read from WhatsApp's app-state store. It can take a moment after
+the first pairing. Set `startupSyncTimeoutSeconds` higher (e.g. `8`) or add the
+chat to `ignoreJids` as a hard override.
+
+### Re-pair / unlink
+
+```bash
+systemctl --user stop whatmessage
+whatmessage logout
+systemctl --user start whatmessage
+journalctl --user -u whatmessage -o cat -f
+```
+
+If logout fails (for example the phone is offline), remove the linked device in
+WhatsApp, stop the service, delete `~/.local/share/whatmessage/store.db`, and
+start it again.
+
+### Update
+
+```bash
+cd /path/to/WhatMessage
+git pull
+./scripts/install.sh
+```
+
+### Uninstall
+
+```bash
+./scripts/uninstall.sh          # keep session/config
+./scripts/uninstall.sh --purge  # remove everything
+```
+
+## Limitations
+
+- Uses an unofficial WhatsApp client. This is not affiliated with WhatsApp.
+  Use it at your own risk; automated or bulk messaging can get an account
+  banned. This service only receives messages and sends replies you type.
+- WhatsApp protocol changes can break whatsmeow. Update the library and rebuild
+  if the connection stops working.
+- Group click targets WhatsApp Web because there is no reliable deep link to an
+  existing group chat.
+- Messages older than `maxAgeMinutes` are not replayed as notifications after a
+  restart.
+- Notification text is visible in Plasma's notification history and lock screen
+  according to your KDE privacy settings.
+
+## Contributing
+
+Bug reports, feature requests and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the development setup and guidelines.
+
+For security issues, use GitHub's private vulnerability reporting as described
+in [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT. whatsmeow is licensed separately under MPL-2.0.

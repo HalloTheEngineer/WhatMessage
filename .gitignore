@@ -1,0 +1,35 @@
+# Build artifacts
+/whatmessage
+/bin/
+/dist/
+*.test
+*.out
+coverage.out
+coverage.html
+
+# Local runtime data (never commit these)
+/config.json
+config.local.json
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+!.env.example
+
+# Go workspace files
+go.work
+go.work.sum
+/vendor/
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db

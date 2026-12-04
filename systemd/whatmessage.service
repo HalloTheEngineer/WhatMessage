@@ -1,0 +1,20 @@
+[Unit]
+Description=WhatMessage - WhatsApp to KDE notification relay
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/whatmessage run
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+SyslogIdentifier=whatmessage
+
+[Install]
+WantedBy=graphical-session.target

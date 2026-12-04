@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN_DIR="${HOME}/.local/bin"
+BIN="${BIN_DIR}/whatmessage"
+UNIT_DIR="${HOME}/.config/systemd/user"
+CONFIG_DIR="${HOME}/.config/whatmessage"
+CONFIG="${CONFIG_DIR}/config.json"
+
+if ! command -v go >/dev/null 2>&1; then
+  echo "error: Go is required (1.26 or newer)." >&2
+  exit 1
+fi
+
+if ! command -v gcc >/dev/null 2>&1; then
+  echo "error: gcc is required to build the SQLite driver." >&2
+  echo "Install a C toolchain (e.g. base-devel on Arch) and retry." >&2
+  exit 1
+fi
+
+VERSION="$(git -C "${REPO}" describe --tags --always --dirty 2>/dev/null || date +%Y%m%d)"
+echo "Building WhatMessage (${VERSION})..."
+mkdir -p "${BIN_DIR}"
+(
+  cd "${REPO}"
+  CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "${BIN}" ./cmd/whatmessage
+)
+chmod 755 "${BIN}"
+
+mkdir -p "${UNIT_DIR}" "${CONFIG_DIR}"
+if [[ ! -f "${CONFIG}" ]]; then
+  install -m 600 "${REPO}/config.example.json" "${CONFIG}"
+  echo "Created ${CONFIG}"
+fi
+install -m 644 "${REPO}/systemd/whatmessage.service" "${UNIT_DIR}/whatmessage.service"
+
+# Make session variables available to the systemd user manager so that
+# click-to-open can launch a browser.
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE 2>/dev/null || true
+systemctl --user daemon-reload
+systemctl --user enable whatmessage.service
+systemctl --user restart whatmessage.service
+
+cat <<EOF
+
+WhatMessage is installed and running.
+
+Show the WhatsApp pairing QR code (the -o cat keeps it scannable):
+  journalctl --user -u whatmessage -o cat -f
+
+Check the service:
+  systemctl --user status whatmessage
+
+Config:
+  ${CONFIG}
+
+To pair with a phone number instead of a QR code, set "pairingPhone" in the
+config to your international number (e.g. "491701234567"), then run:
+  systemctl --user restart whatmessage
+
+EOF

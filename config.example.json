@@ -1,0 +1,17 @@
+{
+  "notifications": {
+    "showGroups": true,
+    "ignoreMuted": true,
+    "maxAgeMinutes": 5,
+    "maxBodyChars": 300,
+    "avatars": true,
+    "inlineReply": true,
+    "clickToOpen": true,
+    "urgency": "normal"
+  },
+  "pairingPhone": "",
+  "ignoreJids": [],
+  "openCommand": "auto",
+  "logLevel": "info",
+  "startupSyncTimeoutSeconds": 3
+}
