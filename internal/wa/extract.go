@@ -122,14 +122,36 @@ func Ignorable(message *waE2E.Message) bool {
 	return false
 }
 
-// QuotePreview returns a short preview of the message being replied to.
-func QuotePreview(message *waE2E.Message) string {
+// QuotePreview returns a short preview of the message being replied to and
+// whether the message is a reply at all. A limit of zero returns no text, but
+// still reports that the message is a reply.
+func QuotePreview(message *waE2E.Message, limit int) (string, bool) {
 	info := ContextInfo(message)
 	if info == nil || info.GetQuotedMessage() == nil {
-		return ""
+		return "", false
+	}
+	if limit <= 0 {
+		return "", true
 	}
 	preview := Collapse(ExtractBody(info.GetQuotedMessage()))
-	return TruncateRunes(preview, 60)
+	return TruncateRunes(preview, limit), true
+}
+
+// BodyWithQuote returns the notification body, marking replies and optionally
+// including a short preview of the referenced message.
+func BodyWithQuote(message *waE2E.Message, quoteChars int) string {
+	body := Collapse(ExtractBody(message))
+	if body == "" {
+		return ""
+	}
+	quote, isReply := QuotePreview(message, quoteChars)
+	if !isReply {
+		return body
+	}
+	if quote == "" {
+		return "↪ " + body
+	}
+	return "↪ " + quote + "  " + body
 }
 
 // ContextInfo finds the context info attached to any common message type.

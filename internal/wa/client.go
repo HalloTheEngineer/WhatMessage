@@ -465,12 +465,9 @@ func (c *Client) processMessage(evt *events.Message) {
 		return
 	}
 
-	body := Collapse(ExtractBody(evt.Message))
+	body := BodyWithQuote(evt.Message, c.cfg.Notifications.QuotePreviewChars)
 	if body == "" {
 		return
-	}
-	if quote := QuotePreview(evt.Message); quote != "" {
-		body = "↪ " + quote + "  " + body
 	}
 
 	isGroup := evt.Info.IsGroup || chat.Server == types.GroupServer

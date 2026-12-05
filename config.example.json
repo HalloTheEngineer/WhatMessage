@@ -4,6 +4,7 @@
     "ignoreMuted": true,
     "maxAgeMinutes": 5,
     "maxBodyChars": 300,
+    "quotePreviewChars": 0,
     "avatars": true,
     "inlineReply": true,
     "clickToOpen": true,

@@ -14,6 +14,9 @@ func TestDefaultsValidate(t *testing.T) {
 	if cfg.KeepaliveReconnectSeconds != 90 {
 		t.Fatalf("unexpected default keepalive threshold: %d", cfg.KeepaliveReconnectSeconds)
 	}
+	if cfg.Notifications.QuotePreviewChars != 0 {
+		t.Fatalf("unexpected default quote preview length: %d", cfg.Notifications.QuotePreviewChars)
+	}
 	if cfg.UrgencyByte() != 1 {
 		t.Fatalf("unexpected default urgency byte: %d", cfg.UrgencyByte())
 	}

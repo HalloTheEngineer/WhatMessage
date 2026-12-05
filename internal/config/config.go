@@ -12,14 +12,15 @@ import (
 
 // Notifications controls what gets shown and how.
 type Notifications struct {
-	ShowGroups    bool   `json:"showGroups"`
-	IgnoreMuted   bool   `json:"ignoreMuted"`
-	MaxAgeMinutes int    `json:"maxAgeMinutes"`
-	MaxBodyChars  int    `json:"maxBodyChars"`
-	Avatars       bool   `json:"avatars"`
-	InlineReply   bool   `json:"inlineReply"`
-	ClickToOpen   bool   `json:"clickToOpen"`
-	Urgency       string `json:"urgency"`
+	ShowGroups        bool   `json:"showGroups"`
+	IgnoreMuted       bool   `json:"ignoreMuted"`
+	MaxAgeMinutes     int    `json:"maxAgeMinutes"`
+	MaxBodyChars      int    `json:"maxBodyChars"`
+	QuotePreviewChars int    `json:"quotePreviewChars"`
+	Avatars           bool   `json:"avatars"`
+	InlineReply       bool   `json:"inlineReply"`
+	ClickToOpen       bool   `json:"clickToOpen"`
+	Urgency           string `json:"urgency"`
 }
 
 // Config is the on-disk configuration.
@@ -50,14 +51,15 @@ type Paths struct {
 func Defaults() Config {
 	return Config{
 		Notifications: Notifications{
-			ShowGroups:    true,
-			IgnoreMuted:   true,
-			MaxAgeMinutes: 5,
-			MaxBodyChars:  300,
-			Avatars:       true,
-			InlineReply:   true,
-			ClickToOpen:   true,
-			Urgency:       "normal",
+			ShowGroups:        true,
+			IgnoreMuted:       true,
+			MaxAgeMinutes:     5,
+			MaxBodyChars:      300,
+			QuotePreviewChars: 0,
+			Avatars:           true,
+			InlineReply:       true,
+			ClickToOpen:       true,
+			Urgency:           "normal",
 		},
 		IgnoreJIDs:                []string{},
 		OpenCommand:               "auto",
@@ -208,6 +210,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Notifications.MaxBodyChars > 4000 {
 		c.Notifications.MaxBodyChars = 4000
+	}
+	if c.Notifications.QuotePreviewChars < 0 {
+		c.Notifications.QuotePreviewChars = 0
+	}
+	if c.Notifications.QuotePreviewChars > 120 {
+		c.Notifications.QuotePreviewChars = 120
 	}
 	if c.Notifications.MaxAgeMinutes < 0 {
 		c.Notifications.MaxAgeMinutes = 0

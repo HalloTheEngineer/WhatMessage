@@ -51,8 +51,46 @@ func TestQuotePreview(t *testing.T) {
 			},
 		},
 	}
-	if got := QuotePreview(msg); got != "the original message" {
-		t.Fatalf("QuotePreview() = %q", got)
+
+	preview, isReply := QuotePreview(msg, 60)
+	if !isReply || preview != "the original message" {
+		t.Fatalf("QuotePreview(60) = %q, %v", preview, isReply)
+	}
+
+	preview, isReply = QuotePreview(msg, 0)
+	if !isReply || preview != "" {
+		t.Fatalf("QuotePreview(0) = %q, %v", preview, isReply)
+	}
+
+	preview, isReply = QuotePreview(msg, 6)
+	if !isReply || preview != "the o…" {
+		t.Fatalf("QuotePreview(6) = %q, %v", preview, isReply)
+	}
+
+	preview, isReply = QuotePreview(&waE2E.Message{Conversation: proto.String("plain")}, 60)
+	if isReply || preview != "" {
+		t.Fatalf("QuotePreview(plain) = %q, %v", preview, isReply)
+	}
+}
+
+func TestBodyWithQuote(t *testing.T) {
+	msg := &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("reply"),
+			ContextInfo: &waE2E.ContextInfo{
+				QuotedMessage: &waE2E.Message{Conversation: proto.String("the original message")},
+			},
+		},
+	}
+	if got := BodyWithQuote(msg, 0); got != "↪ reply" {
+		t.Fatalf("BodyWithQuote(0) = %q", got)
+	}
+	if got := BodyWithQuote(msg, 6); got != "↪ the o…  reply" {
+		t.Fatalf("BodyWithQuote(6) = %q", got)
+	}
+	plain := &waE2E.Message{Conversation: proto.String("plain")}
+	if got := BodyWithQuote(plain, 30); got != "plain" {
+		t.Fatalf("BodyWithQuote(plain) = %q", got)
 	}
 }
 

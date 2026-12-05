@@ -92,6 +92,7 @@ Override it with `WHATMESSAGE_CONFIG=/path/to/config.json`.
 | `notifications.ignoreMuted` | `true` | Skip chats muted in WhatsApp. |
 | `notifications.maxAgeMinutes` | `5` | Ignore messages older than this; `0` disables the limit. |
 | `notifications.maxBodyChars` | `300` | Maximum notification body length (20–4000). |
+| `notifications.quotePreviewChars` | `0` | Characters of a referenced message to show; `0` shows only the `↪` reply marker (max 120). |
 | `notifications.avatars` | `true` | Use profile pictures as notification icons. |
 | `notifications.inlineReply` | `true` | Show KDE's inline reply action. |
 | `notifications.clickToOpen` | `true` | Clicking the notification opens the chat. |
