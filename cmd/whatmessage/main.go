@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +18,8 @@ import (
 	"github.com/HalloTheEngineer/WhatMessage/internal/assets"
 	"github.com/HalloTheEngineer/WhatMessage/internal/config"
 	"github.com/HalloTheEngineer/WhatMessage/internal/notify"
+	"github.com/HalloTheEngineer/WhatMessage/internal/sdnotify"
+	statusstore "github.com/HalloTheEngineer/WhatMessage/internal/status"
 	"github.com/HalloTheEngineer/WhatMessage/internal/wa"
 )
 
@@ -40,6 +43,10 @@ func runMain(args []string) int {
 		return runService(args)
 	case "test-notify":
 		return runTestNotification(args)
+	case "status":
+		return runStatus(args)
+	case "config":
+		return runConfig(args)
 	case "logout":
 		return runLogout(args)
 	case "version", "--version", "-v":
@@ -62,6 +69,9 @@ Usage:
   whatmessage run                 run the relay (used by systemd)
   whatmessage test-notify         post a test notification
   whatmessage test-notify --dry-run
+  whatmessage status [--json]     show service and connection status
+  whatmessage status --verbose    show the full account JID
+  whatmessage config check        validate the configuration
   whatmessage logout              unlink this device from WhatsApp
   whatmessage version
 
@@ -90,6 +100,11 @@ func runService(args []string) int {
 		return 1
 	}
 
+	statusStore, err := statusstore.New(paths.StatusFile, version)
+	if err != nil {
+		logger.Warn().Err(err).Msg("failed to create status snapshot")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -100,15 +115,24 @@ func runService(args []string) int {
 		return 1
 	}
 	client.SetNotifier(notifications)
+	client.SetStatus(statusStore)
+	notifications.SetStatus(statusStore)
 	notifications.SetReplyHandler(func(ctx context.Context, target notify.Target, text string) error {
 		return client.SendText(ctx, target.ChatJID, text)
 	})
 
 	go notifications.Run(ctx)
+	if err := sdnotify.Ready(); err != nil {
+		logger.Warn().Err(err).Msg("failed to notify systemd that the service is ready")
+	}
+	startWatchdog(ctx, logger)
+
 	if err := client.Run(ctx); err != nil {
+		_ = sdnotify.Stopping()
 		logger.Error().Err(err).Msg("WhatsApp relay stopped")
 		return 1
 	}
+	_ = sdnotify.Stopping()
 	logger.Info().Msg("WhatsApp relay stopped")
 	return 0
 }
@@ -206,6 +230,190 @@ func runLogout(args []string) int {
 	return 0
 }
 
+func runStatus(args []string) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	jsonOut := fs.Bool("json", false, "print machine-readable JSON")
+	verbose := fs.Bool("verbose", false, "show the full account JID")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	paths, err := config.ResolvePaths()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "path error: %v\n", err)
+		return 1
+	}
+	snapshot, err := statusstore.Read(paths.StatusFile)
+	haveSnapshot := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "warning: could not read status snapshot: %v\n", err)
+	}
+	service := readSystemdStatus()
+	if !snapshot.StartedAt.IsZero() {
+		snapshot.UptimeSeconds = int64(time.Since(snapshot.StartedAt).Seconds())
+	}
+	if !*verbose {
+		snapshot.JID = statusstore.MaskJID(snapshot.JID)
+	}
+
+	if *jsonOut {
+		output := struct {
+			Service   systemdStatus        `json:"service"`
+			Relay     statusstore.Snapshot `json:"relay"`
+			Available bool                 `json:"available"`
+		}{Service: service, Relay: snapshot, Available: haveSnapshot}
+		raw, _ := json.MarshalIndent(output, "", "  ")
+		fmt.Println(string(raw))
+		return 0
+	}
+
+	fmt.Printf("Service: %s (%s)\n", service.ActiveState, service.SubState)
+	if service.MainPID > 0 {
+		fmt.Printf("  PID: %d\n", service.MainPID)
+	}
+	fmt.Printf("  Restarts: %d\n", service.Restarts)
+	if service.MemoryBytes > 0 {
+		fmt.Printf("  Memory: %s\n", humanBytes(service.MemoryBytes))
+	}
+	if service.StartedAt != "" {
+		fmt.Printf("  Since: %s\n", service.StartedAt)
+	}
+
+	if !haveSnapshot {
+		fmt.Println("Relay: no status snapshot (service has not run yet)")
+		return 0
+	}
+
+	state := "disconnected"
+	if snapshot.Connected {
+		state = "connected"
+	}
+	paired := "not paired"
+	if snapshot.Paired {
+		paired = "paired"
+	}
+	if snapshot.Version != "" {
+		fmt.Printf("Version: %s\n", snapshot.Version)
+	}
+	fmt.Printf("WhatsApp: %s, %s\n", state, paired)
+	if snapshot.JID != "" {
+		fmt.Printf("  Account: %s\n", snapshot.JID)
+	}
+	fmt.Printf("  Keepalive failures: %d\n", snapshot.KeepaliveFailures)
+	if snapshot.LastKeepaliveError != "" {
+		fmt.Printf("  Last keepalive error: %s\n", snapshot.LastKeepaliveError)
+	}
+	fmt.Printf("  Notifications sent: %d\n", snapshot.NotificationsSent)
+	fmt.Printf("  Last notification: %s\n", humanAgo(snapshot.LastNotificationAt))
+	fmt.Printf("  Uptime: %s\n", humanSeconds(snapshot.UptimeSeconds))
+	if snapshot.LastError != "" {
+		fmt.Printf("  Last error: %s (%s)\n", snapshot.LastError, humanAgo(snapshot.LastErrorAt))
+	}
+	fmt.Printf("  Last state change: %s\n", humanAgo(&snapshot.UpdatedAt))
+	return 0
+}
+
+func runConfig(args []string) int {
+	if len(args) == 0 || args[0] != "check" {
+		fmt.Fprintln(os.Stderr, "usage: whatmessage config check")
+		return 2
+	}
+	if len(args) > 1 {
+		fmt.Fprintln(os.Stderr, "usage: whatmessage config check")
+		return 2
+	}
+
+	cfg, paths, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
+		return 2
+	}
+	raw, _ := json.MarshalIndent(cfg, "", "  ")
+	fmt.Printf("Config file: %s\n", paths.ConfigFile)
+	fmt.Printf("Data dir:    %s\n", paths.DataDir)
+	fmt.Printf("Cache dir:   %s\n", paths.CacheDir)
+	fmt.Printf("Database:    %s\n", paths.DBFile)
+	fmt.Printf("Status file: %s\n", paths.StatusFile)
+	fmt.Printf("Icon:        %s\n", paths.IconFile)
+	fmt.Println("Effective configuration:")
+	fmt.Println(string(raw))
+	fmt.Println("OK")
+	return 0
+}
+
+type systemdStatus struct {
+	ActiveState string `json:"activeState"`
+	SubState    string `json:"subState"`
+	MainPID     int    `json:"mainPID"`
+	Restarts    int    `json:"restarts"`
+	MemoryBytes uint64 `json:"memoryBytes"`
+	StartedAt   string `json:"startedAt,omitempty"`
+}
+
+func readSystemdStatus() systemdStatus {
+	info := systemdStatus{ActiveState: "unknown", SubState: "unknown"}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show", "whatmessage.service",
+		"-p", "ActiveState",
+		"-p", "SubState",
+		"-p", "MainPID",
+		"-p", "NRestarts",
+		"-p", "MemoryCurrent",
+		"-p", "ExecMainStartTimestamp",
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return info
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "ActiveState":
+			info.ActiveState = value
+		case "SubState":
+			info.SubState = value
+		case "MainPID":
+			info.MainPID, _ = strconv.Atoi(value)
+		case "NRestarts":
+			info.Restarts, _ = strconv.Atoi(value)
+		case "MemoryCurrent":
+			info.MemoryBytes, _ = strconv.ParseUint(value, 10, 64)
+		case "ExecMainStartTimestamp":
+			info.StartedAt = value
+		}
+	}
+	return info
+}
+
+func startWatchdog(ctx context.Context, logger zerolog.Logger) {
+	interval := sdnotify.WatchdogInterval()
+	if interval <= 0 {
+		return
+	}
+	go func() {
+		if err := sdnotify.Watchdog(); err != nil {
+			logger.Warn().Err(err).Msg("failed to ping systemd watchdog")
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if err := sdnotify.Watchdog(); err != nil {
+					logger.Warn().Err(err).Msg("failed to ping systemd watchdog")
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
 func stopService() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -224,4 +432,44 @@ func newLogger(level string) zerolog.Logger {
 		NoColor:    true,
 	}
 	return zerolog.New(writer).With().Timestamp().Logger().Level(parsed)
+}
+
+func humanSeconds(seconds int64) string {
+	if seconds < 0 {
+		seconds = 0
+	}
+	d := time.Duration(seconds) * time.Second
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	hours := int(d.Hours())
+	minutes := int(d.Minutes()) % 60
+	if hours > 0 {
+		return fmt.Sprintf("%dh%dm", hours, minutes)
+	}
+	return fmt.Sprintf("%dm", minutes)
+}
+
+func humanAgo(at *time.Time) string {
+	if at == nil || at.IsZero() {
+		return "never"
+	}
+	seconds := int64(time.Since(*at).Seconds())
+	if seconds < 0 {
+		seconds = 0
+	}
+	return humanSeconds(seconds) + " ago"
+}
+
+func humanBytes(bytes uint64) string {
+	const unit = 1024
+	if bytes < unit {
+		return fmt.Sprintf("%d B", bytes)
+	}
+	div, exp := uint64(unit), 0
+	for n := bytes / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }

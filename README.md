@@ -67,10 +67,14 @@ WhatsApp will show an 8-character code to enter on your phone.
 ## Commands
 
 ```bash
-whatmessage run                 # run the relay (used by systemd)
-whatmessage test-notify         # post a test notification
+whatmessage run                  # run the relay (used by systemd)
+whatmessage test-notify          # post a test notification
 whatmessage test-notify --dry-run
-whatmessage logout              # unlink this device from WhatsApp
+whatmessage status               # service, connection and counter status
+whatmessage status --json        # machine-readable status
+whatmessage status --verbose     # show the full account JID
+whatmessage config check         # validate the configuration
+whatmessage logout               # unlink this device from WhatsApp
 whatmessage version
 ```
 
@@ -97,6 +101,7 @@ Override it with `WHATMESSAGE_CONFIG=/path/to/config.json`.
 | `openCommand` | `"auto"` | Opener command. `auto` tries `xdg-open`, `kde-open6`, `kde-open`, then `gio open`. |
 | `logLevel` | `"info"` | `debug`, `info`, `warn` or `error`. |
 | `startupSyncTimeoutSeconds` | `3` | Buffer notifications briefly after connecting so mute state is loaded. |
+| `keepaliveReconnectSeconds` | `90` | Force a reconnect after this many seconds of failed keepalive pings (30–600). |
 
 Message bodies are never written to the journal. Only chat names, counts and
 errors are logged.
@@ -125,6 +130,18 @@ whatsmeow (Go, in-process)
 The service is passive by default: it does **not** mark messages as read or send
 read receipts. Replying from the notification sends a new WhatsApp message.
 
+### Reliability
+
+The systemd unit uses `Type=notify` and a 60-second watchdog. WhatMessage sends
+`READY=1` after initialization and a watchdog ping every 30 seconds; if the
+process wedges, systemd restarts it. The `keepaliveReconnectSeconds` setting
+controls how long whatsmeow waits through failed keepalive pings before forcing
+a reconnect.
+
+A private status snapshot is written to
+`~/.cache/whatmessage/status.json` and exposed by `whatmessage status`, including
+connection state, keepalive failures, notification counts and the last error.
+
 ### Files
 
 | Path | Purpose |
@@ -133,6 +150,9 @@ read receipts. Replying from the notification sends a new WhatsApp message.
 | `~/.local/share/whatmessage/store.db` | WhatsApp session and app state |
 | `~/.cache/whatmessage/whatsapp.png` | Bundled fallback icon |
 | `~/.cache/whatmessage/avatars/` | Cached profile pictures (7 days) |
+| `~/.cache/whatmessage/status.json` | Private runtime status snapshot |
+| `~/.local/share/applications/whatmessage.desktop` | Plasma app identity |
+| `~/.local/share/icons/hicolor/256x256/apps/whatmessage.png` | Installed app icon |
 | `~/.config/systemd/user/whatmessage.service` | systemd user unit |
 
 Session data is private (`0600` files, `0700` directories). Do not share

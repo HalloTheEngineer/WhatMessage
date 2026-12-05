@@ -6,7 +6,8 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=notify
+WatchdogSec=60s
 ExecStart=%h/.local/bin/whatmessage run
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 Restart=on-failure

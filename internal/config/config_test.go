@@ -11,6 +11,9 @@ func TestDefaultsValidate(t *testing.T) {
 	if cfg.Notifications.MaxBodyChars != 300 {
 		t.Fatalf("unexpected default max body: %d", cfg.Notifications.MaxBodyChars)
 	}
+	if cfg.KeepaliveReconnectSeconds != 90 {
+		t.Fatalf("unexpected default keepalive threshold: %d", cfg.KeepaliveReconnectSeconds)
+	}
 	if cfg.UrgencyByte() != 1 {
 		t.Fatalf("unexpected default urgency byte: %d", cfg.UrgencyByte())
 	}

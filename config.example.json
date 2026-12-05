@@ -13,5 +13,6 @@
   "ignoreJids": [],
   "openCommand": "auto",
   "logLevel": "info",
-  "startupSyncTimeoutSeconds": 3
+  "startupSyncTimeoutSeconds": 3,
+  "keepaliveReconnectSeconds": 90
 }

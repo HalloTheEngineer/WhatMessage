@@ -7,6 +7,8 @@ BIN="${BIN_DIR}/whatmessage"
 UNIT_DIR="${HOME}/.config/systemd/user"
 CONFIG_DIR="${HOME}/.config/whatmessage"
 CONFIG="${CONFIG_DIR}/config.json"
+APPLICATIONS_DIR="${HOME}/.local/share/applications"
+ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"
 
 if ! command -v go >/dev/null 2>&1; then
   echo "error: Go is required (1.26 or newer)." >&2
@@ -34,6 +36,13 @@ if [[ ! -f "${CONFIG}" ]]; then
   echo "Created ${CONFIG}"
 fi
 install -m 644 "${REPO}/systemd/whatmessage.service" "${UNIT_DIR}/whatmessage.service"
+mkdir -p "${APPLICATIONS_DIR}" "${ICON_DIR}"
+install -m 644 "${REPO}/assets/whatmessage.desktop" "${APPLICATIONS_DIR}/whatmessage.desktop"
+install -m 644 "${REPO}/internal/assets/whatsapp.png" "${ICON_DIR}/whatmessage.png"
+update-desktop-database "${APPLICATIONS_DIR}" 2>/dev/null || true
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+fi
 
 # Make session variables available to the systemd user manager so that
 # click-to-open can launch a browser.

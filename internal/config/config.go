@@ -30,6 +30,7 @@ type Config struct {
 	OpenCommand               string        `json:"openCommand"`
 	LogLevel                  string        `json:"logLevel"`
 	StartupSyncTimeoutSeconds int           `json:"startupSyncTimeoutSeconds"`
+	KeepaliveReconnectSeconds int           `json:"keepaliveReconnectSeconds"`
 
 	ignoreSet map[string]struct{}
 }
@@ -42,6 +43,7 @@ type Paths struct {
 	CacheDir   string
 	AvatarDir  string
 	IconFile   string
+	StatusFile string
 }
 
 // Defaults returns a config with every option set to its default value.
@@ -61,6 +63,7 @@ func Defaults() Config {
 		OpenCommand:               "auto",
 		LogLevel:                  "info",
 		StartupSyncTimeoutSeconds: 3,
+		KeepaliveReconnectSeconds: 90,
 		ignoreSet:                 map[string]struct{}{},
 	}
 }
@@ -99,6 +102,7 @@ func ResolvePaths() (Paths, error) {
 		CacheDir:   cacheDir,
 		AvatarDir:  filepath.Join(cacheDir, "avatars"),
 		IconFile:   filepath.Join(cacheDir, "whatsapp.png"),
+		StatusFile: filepath.Join(cacheDir, "status.json"),
 	}, nil
 }
 
@@ -213,6 +217,15 @@ func (c *Config) Validate() error {
 	}
 	if c.StartupSyncTimeoutSeconds > 60 {
 		c.StartupSyncTimeoutSeconds = 60
+	}
+	if c.KeepaliveReconnectSeconds == 0 {
+		c.KeepaliveReconnectSeconds = 90
+	}
+	if c.KeepaliveReconnectSeconds < 30 {
+		c.KeepaliveReconnectSeconds = 30
+	}
+	if c.KeepaliveReconnectSeconds > 600 {
+		c.KeepaliveReconnectSeconds = 600
 	}
 	if c.PairingPhone != "" && strings.HasPrefix(c.PairingPhone, "0") {
 		return errors.New("pairingPhone must be in international format, without a leading 0")

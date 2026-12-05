@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=WhatMessage
+GenericName=WhatsApp Notification Relay
+Comment=Relay WhatsApp messages to KDE notifications
+Exec=whatmessage run
+Icon=whatmessage
+Terminal=false
+NoDisplay=true
+Categories=Network;InstantMessaging;
+Keywords=WhatsApp;KDE;notifications;
+StartupNotify=false
+X-GNOME-UsesNotifications=true

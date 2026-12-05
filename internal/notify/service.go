@@ -16,6 +16,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/HalloTheEngineer/WhatMessage/internal/config"
+	statusstore "github.com/HalloTheEngineer/WhatMessage/internal/status"
 )
 
 const (
@@ -68,6 +69,7 @@ type Service struct {
 
 	replyHandler ReplyHandler
 	openHandler  func(ctx context.Context, target Target) error
+	status       *statusstore.Store
 }
 
 // New creates a notification service. Run must be started before Send.
@@ -92,6 +94,13 @@ func (s *Service) SetReplyHandler(handler ReplyHandler) {
 func (s *Service) SetOpenHandler(handler func(ctx context.Context, target Target) error) {
 	s.mu.Lock()
 	s.openHandler = handler
+	s.mu.Unlock()
+}
+
+// SetStatus wires the status snapshot store.
+func (s *Service) SetStatus(store *statusstore.Store) {
+	s.mu.Lock()
+	s.status = store
 	s.mu.Unlock()
 }
 
@@ -226,8 +235,9 @@ func (s *Service) Send(ctx context.Context, n Notification) error {
 	}
 
 	hints := map[string]dbus.Variant{
-		"urgency":  dbus.MakeVariant(n.Urgency),
-		"category": dbus.MakeVariant("im.received"),
+		"urgency":       dbus.MakeVariant(n.Urgency),
+		"category":      dbus.MakeVariant("im.received"),
+		"desktop-entry": dbus.MakeVariant("whatmessage"),
 	}
 	if n.AvatarPath != "" {
 		hints["image-path"] = dbus.MakeVariant(fileURI(n.AvatarPath))
@@ -266,8 +276,12 @@ func (s *Service) Send(ctx context.Context, n Notification) error {
 
 	s.mu.Lock()
 	s.pending[id] = pending{target: n.Target, created: time.Now()}
+	status := s.status
 	s.pruneLocked()
 	s.mu.Unlock()
+	if status != nil {
+		status.NotificationSent()
+	}
 	return nil
 }
 
@@ -362,6 +376,12 @@ func (s *Service) reply(ctx context.Context, target Target, text string) {
 	defer cancel()
 	if err := handler(replyCtx, target, text); err != nil {
 		s.log.Error().Err(err).Str("chat", target.ChatName).Msg("failed to send inline reply")
+		s.mu.Lock()
+		status := s.status
+		s.mu.Unlock()
+		if status != nil {
+			status.SetLastError("inline reply failed: " + err.Error())
+		}
 		return
 	}
 	s.log.Info().Str("chat", target.ChatName).Msg("inline reply sent")

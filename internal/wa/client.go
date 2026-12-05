@@ -25,6 +25,7 @@ import (
 
 	"github.com/HalloTheEngineer/WhatMessage/internal/config"
 	"github.com/HalloTheEngineer/WhatMessage/internal/notify"
+	statusstore "github.com/HalloTheEngineer/WhatMessage/internal/status"
 )
 
 // Notifier is the notification sink used by the WhatsApp client.
@@ -44,6 +45,7 @@ type Client struct {
 	store  *sqlstore.Container
 	client *whatsmeow.Client
 	notify Notifier
+	status *statusstore.Store
 	avatar *avatarCache
 
 	ctx    context.Context
@@ -85,6 +87,9 @@ func New(ctx context.Context, cfg config.Config, paths config.Paths, log zerolog
 		return nil, fmt.Errorf("load WhatsApp device: %w", err)
 	}
 
+	threshold := time.Duration(cfg.KeepaliveReconnectSeconds) * time.Second
+	whatsmeow.KeepAliveMaxFailTime = threshold
+
 	wm := whatsmeow.NewClient(device, waLog.Zerolog(log))
 	wm.EmitAppStateEventsOnFullSync = true
 
@@ -109,6 +114,19 @@ func New(ctx context.Context, cfg config.Config, paths config.Paths, log zerolog
 // SetNotifier wires the notification sink.
 func (c *Client) SetNotifier(n Notifier) {
 	c.notify = n
+}
+
+// SetStatus wires the status snapshot store.
+func (c *Client) SetStatus(s *statusstore.Store) {
+	c.status = s
+	if s == nil {
+		return
+	}
+	jid := ""
+	if c.client.Store.ID != nil {
+		jid = c.client.Store.ID.String()
+	}
+	s.SetConnection(false, c.client.Store.ID != nil, jid)
 }
 
 // Run connects (pairing first if needed) and processes messages until ctx ends.
@@ -148,6 +166,10 @@ func (c *Client) Close() {
 		}
 		if c.store != nil {
 			_ = c.store.Close()
+		}
+		if c.status != nil {
+			paired := c.client != nil && c.client.Store.ID != nil
+			c.status.SetConnection(false, paired, "")
 		}
 	})
 }
@@ -343,16 +365,21 @@ func (c *Client) handleEvent(evt any) {
 	case *events.Message:
 		c.enqueue(v)
 	case *events.Connected:
-		jid := "unknown"
+		jid := ""
 		if c.client.Store.ID != nil {
 			jid = c.client.Store.ID.String()
 		}
 		c.log.Info().Str("jid", jid).Msg("connected to WhatsApp")
+		c.status.SetConnection(true, true, jid)
+		c.status.SetKeepalive(0, "")
 		c.startStartupWindow()
 	case *events.Disconnected:
 		c.log.Warn().Msg("disconnected from WhatsApp; reconnecting")
+		c.status.SetConnection(false, c.client.Store.ID != nil, "")
 	case *events.LoggedOut:
 		c.log.Error().Msg("WhatsApp session was logged out; clearing credentials")
+		c.status.SetConnection(false, false, "")
+		c.status.SetLastError("WhatsApp session logged out")
 		delCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if c.client.Store.ID != nil {
 			if err := c.client.Store.Delete(delCtx); err != nil {
@@ -362,7 +389,20 @@ func (c *Client) handleEvent(evt any) {
 		cancel()
 		c.fail(errors.New("WhatsApp session logged out; restarting to pair again"))
 	case *events.StreamReplaced:
+		c.status.SetConnection(false, c.client.Store.ID != nil, "")
+		c.status.SetLastError("another WhatMessage instance is using this WhatsApp session")
 		c.fail(errors.New("another WhatMessage instance is using this WhatsApp session"))
+	case *events.KeepAliveTimeout:
+		lastSuccess := time.Since(v.LastSuccess).Round(time.Second)
+		c.status.SetKeepalive(v.ErrorCount, "last successful keepalive "+lastSuccess.String()+" ago")
+		if v.ErrorCount == 1 {
+			c.log.Warn().Int("failures", v.ErrorCount).Dur("since_last_success", lastSuccess).Msg("keepalive is failing; waiting for automatic reconnect")
+		} else {
+			c.log.Debug().Int("failures", v.ErrorCount).Dur("since_last_success", lastSuccess).Msg("keepalive still failing")
+		}
+	case *events.KeepAliveRestored:
+		c.status.SetKeepalive(0, "")
+		c.log.Info().Msg("keepalive restored")
 	case *events.OfflineSyncCompleted:
 		c.log.Debug().Int("count", v.Count).Msg("offline sync complete")
 		c.markReady()
@@ -486,6 +526,7 @@ func (c *Client) processMessage(evt *events.Message) {
 	defer cancel()
 	if err := c.notify.Send(sendCtx, n); err != nil {
 		c.log.Warn().Err(err).Str("chat", summary).Msg("failed to post notification")
+		c.status.SetLastError("notification failed: " + err.Error())
 		return
 	}
 	c.log.Debug().Str("chat", summary).Bool("group", isGroup).Msg("notification posted")
