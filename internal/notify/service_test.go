@@ -56,6 +56,17 @@ func TestActionAndReplyHandling(t *testing.T) {
 	}
 }
 
+func TestAppIconIgnoresAvatar(t *testing.T) {
+	svc := testService()
+	if got := svc.appIcon(); got != "/tmp/icon.png" {
+		t.Fatalf("appIcon() = %q", got)
+	}
+	svc.iconPath = ""
+	if got := svc.appIcon(); got != "whatmessage" {
+		t.Fatalf("fallback appIcon() = %q", got)
+	}
+}
+
 func TestChatURL(t *testing.T) {
 	if got := chatURL(Target{Phone: "4912345"}); got != "https://wa.me/4912345" {
 		t.Fatalf("dm URL = %q", got)

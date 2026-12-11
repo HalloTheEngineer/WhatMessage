@@ -11,7 +11,8 @@ user service**, posts each incoming message to the KDE notification server over
 D-Bus, and supports:
 
 - native KDE notifications with sender/group names
-- profile pictures as notification icons
+- profile pictures as notification images
+- mentions resolved to saved contact names
 - click-to-open in WhatsApp Web
 - inline reply directly from the notification
 - group chats, media labels, quoted-message previews
@@ -93,7 +94,7 @@ Override it with `WHATMESSAGE_CONFIG=/path/to/config.json`.
 | `notifications.maxAgeMinutes` | `5` | Ignore messages older than this; `0` disables the limit. |
 | `notifications.maxBodyChars` | `300` | Maximum notification body length (20–4000). |
 | `notifications.quotePreviewChars` | `0` | Characters of a referenced message to show; `0` shows only the `↪` reply marker (max 120). |
-| `notifications.avatars` | `true` | Use profile pictures as notification icons. |
+| `notifications.avatars` | `true` | Use profile pictures as the notification image. |
 | `notifications.inlineReply` | `true` | Show KDE's inline reply action. |
 | `notifications.clickToOpen` | `true` | Clicking the notification opens the chat. |
 | `notifications.urgency` | `"normal"` | `low`, `normal` or `critical`. |
@@ -120,7 +121,8 @@ whatsmeow (Go, in-process)
       ├─ org.freedesktop.Notifications.Notify
       │       • summary = sender or group name
       │       • body = text or media label
-      │       • icon = profile picture
+      │       • icon = WhatMessage app icon
+      │       • image = profile picture
       │       • actions = Open / Reply
       │
       └─ ActionInvoked / NotificationReplied
@@ -130,6 +132,11 @@ whatsmeow (Go, in-process)
 
 The service is passive by default: it does **not** mark messages as read or send
 read receipts. Replying from the notification sends a new WhatsApp message.
+
+Group mentions are resolved locally from the WhatsApp contact store. The saved
+contact name is preferred, followed by the person's WhatsApp push name, a
+business name, the phone number, and finally the raw numeric ID if none of
+those are known.
 
 ### Reliability
 

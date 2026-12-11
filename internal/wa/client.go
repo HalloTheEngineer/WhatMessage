@@ -469,6 +469,9 @@ func (c *Client) processMessage(evt *events.Message) {
 	if body == "" {
 		return
 	}
+	mentionCtx, cancelMentions := context.WithTimeout(c.ctx, 2*time.Second)
+	body = c.resolveMentions(mentionCtx, evt.Message, body, c.cfg.Notifications.QuotePreviewChars > 0)
+	cancelMentions()
 
 	isGroup := evt.Info.IsGroup || chat.Server == types.GroupServer
 	sender := c.senderName(evt.Info)

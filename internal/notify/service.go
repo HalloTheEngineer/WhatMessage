@@ -250,10 +250,7 @@ func (s *Service) Send(ctx context.Context, n Notification) error {
 		hints["x-kde-reply-placeholder-text"] = dbus.MakeVariant(placeholder)
 	}
 
-	icon := s.iconPath
-	if n.AvatarPath != "" {
-		icon = n.AvatarPath
-	}
+	icon := s.appIcon()
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	call := obj.CallWithContext(callCtx, iface+".Notify", 0,
@@ -283,6 +280,15 @@ func (s *Service) Send(ctx context.Context, n Notification) error {
 		status.NotificationSent()
 	}
 	return nil
+}
+
+// appIcon returns the application icon shown in the notification header.
+// Chat avatars are exposed separately through the image-path hint.
+func (s *Service) appIcon() string {
+	if s.iconPath != "" {
+		return s.iconPath
+	}
+	return "whatmessage"
 }
 
 func (s *Service) waitConnected(ctx context.Context) (dbus.BusObject, error) {
