@@ -107,8 +107,9 @@ func (a *App) buildWindow() {
 	a.syncButton.SetAccessibleName("Sync saved contacts and groups without downloading messages")
 	sidebarLayout.AddWidget(a.syncButton.QWidget)
 	a.recentButton = qt.NewQPushButton2()
-	a.recentButton.SetText("Sync conversations")
-	a.recentButton.SetAccessibleName("Sync recent conversations without downloading messages")
+	a.recentButton.SetText("Request recent metadata")
+	a.recentButton.SetAccessibleName("Request recent conversation metadata; phone support varies; downloads no messages")
+	a.recentButton.SetToolTip("Phone support varies. Directory search is not WhatsApp Web recency.")
 	sidebarLayout.AddWidget(a.recentButton.QWidget)
 	splitter.AddWidget(sidebar)
 
@@ -156,6 +157,7 @@ func (a *App) buildWindow() {
 
 	a.status = qt.NewQLabel2()
 	a.status.SetText("")
+	a.status.SetWordWrap(true)
 	paneLayout.AddWidget(a.status.QWidget)
 	splitter.AddWidget(pane)
 	splitter.SetSizes([]int{300, 700})
@@ -290,7 +292,7 @@ func (a *App) setSyncButtons(enabled bool) {
 		a.olderButton.SetEnabled(enabled)
 		a.syncButton.SetText("Sync directory")
 		if enabled {
-			a.recentButton.SetText("Sync conversations")
+			a.recentButton.SetText("Request recent metadata")
 		} else {
 			a.recentButton.SetText("Cancel sync")
 		}
@@ -326,7 +328,7 @@ func (a *App) syncRecent() {
 		defer cancel()
 		if _, err := a.client.SyncRecent(ctx, 0); err != nil {
 			a.endSyncUI()
-			a.setStatus(fmt.Sprintf("Sync failed: %v", err))
+			a.setStatus(syncFailureText(model.SyncRecent, err.Error()))
 		}
 	}()
 }
@@ -422,7 +424,7 @@ func (a *App) syncFinished(state model.SyncState) {
 		case model.SyncDirectory:
 			a.setStatus(fmt.Sprintf("Directory updated: %d contacts and groups; no messages downloaded", state.Chats))
 		case model.SyncRecent:
-			a.setStatus(fmt.Sprintf("Conversations updated: %d chats; no messages downloaded", state.Chats))
+			a.setStatus(fmt.Sprintf("Conversation metadata updated: %d chats; no messages downloaded", state.Chats))
 		default:
 			a.setStatus(fmt.Sprintf("Sync complete: %d chats, %d new messages", state.Chats, state.Messages))
 		}
@@ -555,7 +557,7 @@ func (a *App) handleEvent(evt model.Event) {
 			label := "Syncing contacts and groups…"
 			switch syncState.Kind {
 			case model.SyncRecent:
-				label = "Syncing conversations…"
+				label = "Requesting conversation metadata…"
 			case model.SyncHistory:
 				label = "Loading older messages…"
 			}
@@ -569,7 +571,7 @@ func (a *App) handleEvent(evt model.Event) {
 			a.syncFinished(syncState)
 		case model.SyncFailed:
 			a.endSyncUI()
-			a.setStatus("Sync failed: " + syncState.Message)
+			a.setStatus(syncFailureText(syncState.Kind, syncState.Message))
 		case model.SyncCancelled:
 			a.endSyncUI()
 			a.setStatus("Sync cancelled")
@@ -580,6 +582,17 @@ func (a *App) handleEvent(evt model.Event) {
 			a.setStatus("WhatsApp disconnected")
 		}
 	}
+}
+
+func syncFailureText(kind model.SyncKind, message string) string {
+	if kind != model.SyncRecent {
+		return "Sync failed: " + message
+	}
+	detail := strings.TrimSpace(message)
+	if detail == "" {
+		detail = "request failed"
+	}
+	return "Conversation metadata unavailable: " + detail + "; directory search is not WhatsApp Web recency"
 }
 
 func (a *App) setStatus(text string) {
