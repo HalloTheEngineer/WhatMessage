@@ -14,16 +14,15 @@ import (
 )
 
 type fakeMessenger struct {
-	sent                []string
-	replies             []string
-	sendErr             error
-	syncErr             error
-	connected           bool
-	recentConversations uint32
-	recentMessages      uint32
-	historyChat         string
-	historyCount        int
-	cancelled           int
+	sent           []string
+	replies        []string
+	sendErr        error
+	syncErr        error
+	connected      bool
+	directoryCalls int
+	historyChat    string
+	historyCount   int
+	cancelled      int
 }
 
 func (f *fakeMessenger) SendText(ctx context.Context, jid, text, replyTo string) (string, error) {
@@ -34,10 +33,9 @@ func (f *fakeMessenger) SendText(ctx context.Context, jid, text, replyTo string)
 	f.replies = append(f.replies, replyTo)
 	return "test-message-id", nil
 }
-func (f *fakeMessenger) SyncRecent(ctx context.Context, conversations, messages uint32) (model.SyncState, error) {
-	f.recentConversations = conversations
-	f.recentMessages = messages
-	return model.SyncState{Kind: model.SyncRecent, Status: model.SyncRunning}, f.syncErr
+func (f *fakeMessenger) SyncDirectory(ctx context.Context) (model.SyncState, error) {
+	f.directoryCalls++
+	return model.SyncState{Kind: model.SyncDirectory, Status: model.SyncRunning}, f.syncErr
 }
 func (f *fakeMessenger) SyncHistory(ctx context.Context, chat string, count int) (model.SyncState, error) {
 	f.historyChat = chat

@@ -24,7 +24,7 @@ import (
 // Messenger exposes the WhatsApp operations used by the control API.
 type Messenger interface {
 	SendText(ctx context.Context, jid, text, replyTo string) (string, error)
-	SyncRecent(ctx context.Context, conversations, messages uint32) (model.SyncState, error)
+	SyncDirectory(ctx context.Context) (model.SyncState, error)
 	SyncHistory(ctx context.Context, chat string, count int) (model.SyncState, error)
 	CancelSync()
 	IsConnected() bool
@@ -94,7 +94,7 @@ func (s *Server) Serve(ctx context.Context, socketPath string) error {
 	mux.HandleFunc("GET /v1/messages", s.handleMessages)
 	mux.HandleFunc("POST /v1/messages", s.handleSend)
 	mux.HandleFunc("POST /v1/read", s.handleRead)
-	mux.HandleFunc("POST /v1/sync/recent", s.handleSyncRecent)
+	mux.HandleFunc("POST /v1/sync/directory", s.handleSyncDirectory)
 	mux.HandleFunc("POST /v1/sync/history", s.handleSyncHistory)
 	mux.HandleFunc("DELETE /v1/sync", s.handleSyncCancel)
 	mux.HandleFunc("GET /v1/events", s.handleEvents)
@@ -203,16 +203,12 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, ipc.SendResponse{ID: id})
 }
 
-func (s *Server) handleSyncRecent(w http.ResponseWriter, r *http.Request) {
-	var req ipc.SyncRecentRequest
-	if err := decodeBody(w, r, &req); err != nil {
-		return
-	}
+func (s *Server) handleSyncDirectory(w http.ResponseWriter, r *http.Request) {
 	if s.messenger == nil {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "WhatsApp is not available")
 		return
 	}
-	state, err := s.messenger.SyncRecent(r.Context(), req.Conversations, req.MessagesPerConversation)
+	state, err := s.messenger.SyncDirectory(r.Context())
 	if err != nil {
 		writeSyncError(w, err)
 		return
@@ -366,15 +362,17 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 func writeSyncError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, model.ErrSyncInProgress):
-		writeError(w, http.StatusConflict, "sync_in_progress", "another history sync is already running")
+		writeError(w, http.StatusConflict, "sync_in_progress", "another sync is already running")
 	case errors.Is(err, model.ErrNoHistoryAnchor):
 		writeError(w, http.StatusConflict, "no_history_anchor", "receive or send a message in this chat first")
 	case errors.Is(err, model.ErrNotConnected):
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "WhatsApp is not connected")
+	case errors.Is(err, model.ErrSyncUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "unavailable", err.Error())
 	case errors.Is(err, model.ErrInvalidSyncRequest):
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 	default:
-		writeError(w, http.StatusBadGateway, "sync_failed", "history request could not be sent")
+		writeError(w, http.StatusBadGateway, "sync_failed", "sync request could not be started")
 	}
 }
 

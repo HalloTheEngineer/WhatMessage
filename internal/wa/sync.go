@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
-	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -19,10 +19,7 @@ import (
 const (
 	syncResponseTimeout = 2 * time.Minute
 	syncQuietPeriod     = 15 * time.Second
-
-	maxRecentConversations = 25
-	maxRecentMessages      = 3
-	maxHistoryPageSize     = 50
+	maxHistoryPageSize  = 50
 )
 
 // CancelSync cancels the active request, if any.
@@ -46,12 +43,18 @@ func (c *Client) syncRunning() bool {
 	return c.syncActive != nil
 }
 
-func (c *Client) beginSync(kind model.SyncKind, chatJID string) (uint64, error) {
+func (c *Client) beginSync(kind model.SyncKind, chatJID string) (uint64, context.Context, error) {
 	c.syncMu.Lock()
 	if c.syncActive != nil {
 		c.syncMu.Unlock()
-		return 0, model.ErrSyncInProgress
+		return 0, nil, model.ErrSyncInProgress
 	}
+	base := c.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	syncCtx, cancel := context.WithCancel(base)
+	c.syncCancel = cancel
 	c.syncGeneration++
 	generation := c.syncGeneration
 	now := time.Now().UTC()
@@ -61,11 +64,11 @@ func (c *Client) beginSync(kind model.SyncKind, chatJID string) (uint64, error) 
 	}
 	c.syncActive = &state
 	c.syncTimeout = time.AfterFunc(syncResponseTimeout, func() {
-		c.finishSync(generation, model.SyncFailed, "timed out waiting for the phone")
+		c.finishSync(generation, model.SyncFailed, "sync timed out")
 	})
 	c.syncMu.Unlock()
 	c.publishSync(state)
-	return generation, nil
+	return generation, syncCtx, nil
 }
 
 func (c *Client) finishSync(generation uint64, status model.SyncStatus, message string) {
@@ -97,6 +100,10 @@ func (c *Client) finishSyncLocked(status model.SyncStatus, message string) model
 		c.syncQuiet.Stop()
 		c.syncQuiet = nil
 	}
+	if c.syncCancel != nil {
+		c.syncCancel()
+		c.syncCancel = nil
+	}
 	c.syncActive = nil
 	return state
 }
@@ -119,7 +126,7 @@ func (c *Client) publishSync(state model.SyncState) {
 		Uint32("progress", state.Progress).
 		Int("chats", state.Chats).
 		Int("messages", state.Messages).
-		Msg("history sync state")
+		Msg("sync state")
 	sink, ok := c.sink.(SyncSink)
 	if !ok || sink == nil {
 		return
@@ -131,33 +138,172 @@ func (c *Client) publishSync(state model.SyncState) {
 	sink.SyncChanged(ctx, state)
 }
 
-// SyncRecent asks the primary phone for a small, bounded set of recent chats.
-// The response arrives asynchronously as a HistorySync event.
-func (c *Client) SyncRecent(ctx context.Context, conversations, messages uint32) (model.SyncState, error) {
-	if conversations == 0 {
-		conversations = maxRecentConversations
+// SyncDirectory refreshes the chat list from saved contacts and joined-group
+// metadata. It runs asynchronously and never requests or imports messages.
+func (c *Client) SyncDirectory(ctx context.Context) (model.SyncState, error) {
+	// Serialize startup with Close so Wait never races with Add.
+	c.directoryMu.Lock()
+	defer c.directoryMu.Unlock()
+	if c.directoryClosing {
+		return model.SyncState{}, model.ErrNotConnected
 	}
-	if messages == 0 {
-		messages = 1
-	}
-	if conversations > maxRecentConversations || messages > maxRecentMessages {
-		return model.SyncState{}, fmt.Errorf("%w: recent sync limits are %d chats and %d messages per chat", model.ErrInvalidSyncRequest, maxRecentConversations, maxRecentMessages)
+	c.directoryWG.Add(1)
+	started := false
+	defer func() {
+		if !started {
+			c.directoryWG.Done()
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		return model.SyncState{}, err
 	}
 	if !c.IsConnected() {
 		return model.SyncState{}, model.ErrNotConnected
 	}
-	generation, err := c.beginSync(model.SyncRecent, "")
+	if c.messages == nil {
+		return model.SyncState{}, model.ErrSyncUnavailable
+	}
+	generation, syncCtx, err := c.beginSync(model.SyncDirectory, "")
 	if err != nil {
 		return model.SyncState{}, err
 	}
-	request := buildRecentConversationsRequest(conversations, messages)
-	if _, err := c.client.SendPeerMessage(ctx, request); err != nil {
-		c.log.Error().Err(err).Msg("recent conversations request failed")
-		c.finishSync(generation, model.SyncFailed, "request could not be sent")
-		return model.SyncState{}, fmt.Errorf("request recent conversations: %w", err)
-	}
 	state, _ := c.SyncSnapshot()
+	started = true
+	go func() {
+		defer c.directoryWG.Done()
+		c.runDirectorySync(syncCtx, generation)
+	}()
 	return state, nil
+}
+
+func (c *Client) runDirectorySync(ctx context.Context, generation uint64) {
+	chats, err := c.fetchDirectoryChats(ctx)
+	if err != nil {
+		c.directorySyncFailed(ctx, generation, err)
+		return
+	}
+	stored, err := c.messages.UpsertDirectoryChats(ctx, chats)
+	if err != nil {
+		c.directorySyncFailed(ctx, generation, fmt.Errorf("store directory: %w", err))
+		return
+	}
+	if c.sink != nil {
+		for _, chat := range stored {
+			c.sink.ChatStored(ctx, chat)
+		}
+	}
+
+	c.syncMu.Lock()
+	if c.syncActive == nil || c.syncGeneration != generation {
+		c.syncMu.Unlock()
+		return
+	}
+	c.syncActive.Chats = len(stored)
+	c.syncActive.Messages = 0
+	state := c.finishSyncLocked(model.SyncComplete, "")
+	c.syncMu.Unlock()
+	c.publishSync(state)
+}
+
+func (c *Client) directorySyncFailed(ctx context.Context, generation uint64, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	c.log.Error().Err(err).Msg("directory sync failed")
+	c.finishSync(generation, model.SyncFailed, "directory sync failed")
+}
+
+func (c *Client) fetchDirectoryChats(ctx context.Context) ([]model.Chat, error) {
+	if c.client == nil || c.client.Store == nil || c.client.Store.Contacts == nil {
+		return nil, errors.New("WhatsApp metadata store is unavailable")
+	}
+	// Group queries can enrich the contact cache, so fetch groups first.
+	groups, err := c.client.GetJoinedGroups(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list joined groups: %w", err)
+	}
+	contacts, err := c.client.Store.Contacts.GetAllContacts(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list saved contacts: %w", err)
+	}
+	chats := buildDirectoryChats(contacts, groups)
+	if c.client.Store.ChatSettings != nil {
+		for i := range chats {
+			jid, err := types.ParseJID(chats[i].JID)
+			if err != nil {
+				return nil, fmt.Errorf("parse directory JID: %w", err)
+			}
+			settings, err := c.client.Store.ChatSettings.GetChatSettings(ctx, jid)
+			if err != nil {
+				return nil, fmt.Errorf("load chat settings: %w", err)
+			}
+			if !settings.Found {
+				continue
+			}
+			chats[i].MutedUntil = settings.MutedUntil
+			if chats[i].MutedUntil.Before(time.Now()) {
+				chats[i].MutedUntil = time.Time{}
+			}
+			chats[i].Pinned = settings.Pinned
+			chats[i].Archived = settings.Archived
+		}
+	}
+	return chats, nil
+}
+
+func buildDirectoryChats(contacts map[types.JID]types.ContactInfo, groups []*types.GroupInfo) []model.Chat {
+	byJID := make(map[string]model.Chat, len(contacts)+len(groups))
+	for jid, contact := range contacts {
+		jid = jid.ToNonAD()
+		if jid.Server == types.LegacyUserServer {
+			jid.Server = types.DefaultUserServer
+		}
+		if !validDirectoryJID(jid) || jid.Server == types.GroupServer {
+			continue
+		}
+		name := bestContactName([]types.ContactInfo{contact})
+		if name == "" {
+			name = displayJID(jid)
+		}
+		chat := model.Chat{JID: jid.String(), Name: name}
+		if jid.Server == types.DefaultUserServer {
+			chat.Phone = jid.User
+		}
+		byJID[chat.JID] = chat
+	}
+	for _, group := range groups {
+		if group == nil {
+			continue
+		}
+		jid := group.JID.ToNonAD()
+		if !validDirectoryJID(jid) || jid.Server != types.GroupServer {
+			continue
+		}
+		name := strings.TrimSpace(group.Name)
+		if name == "" {
+			name = "Unnamed group"
+		}
+		byJID[jid.String()] = model.Chat{
+			JID: jid.String(), Name: name, IsGroup: true,
+			CreatedAt: group.GroupCreated, UpdatedAt: group.NameSetAt,
+		}
+	}
+	jids := make([]string, 0, len(byJID))
+	for jid := range byJID {
+		jids = append(jids, jid)
+	}
+	sort.Strings(jids)
+	chats := make([]model.Chat, 0, len(jids))
+	for _, jid := range jids {
+		chats = append(chats, byJID[jid])
+	}
+	return chats
+}
+
+func validDirectoryJID(jid types.JID) bool {
+	return !jid.IsEmpty() && jid.User != "" &&
+		jid.Server != types.BroadcastServer && jid.Server != types.NewsletterServer
 }
 
 // SyncHistory asks the primary phone for messages immediately before the
@@ -175,7 +321,7 @@ func (c *Client) SyncHistory(ctx context.Context, chatJID string, count int) (mo
 	}
 	chat = chat.ToNonAD()
 	if c.messages == nil {
-		return model.SyncState{}, model.ErrNoHistoryAnchor
+		return model.SyncState{}, model.ErrSyncUnavailable
 	}
 	oldest, err := c.messages.OldestMessage(ctx, chat.String())
 	if errors.Is(err, store.ErrNotFound) {
@@ -187,10 +333,11 @@ func (c *Client) SyncHistory(ctx context.Context, chatJID string, count int) (mo
 	if !c.IsConnected() {
 		return model.SyncState{}, model.ErrNotConnected
 	}
-	generation, err := c.beginSync(model.SyncHistory, chat.String())
+	generation, _, err := c.beginSync(model.SyncHistory, chat.String())
 	if err != nil {
 		return model.SyncState{}, err
 	}
+	state, _ := c.SyncSnapshot()
 	info := &types.MessageInfo{
 		MessageSource: types.MessageSource{
 			Chat: chat, IsFromMe: oldest.FromMe, IsGroup: chat.Server == types.GroupServer,
@@ -204,23 +351,7 @@ func (c *Client) SyncHistory(ctx context.Context, chatJID string, count int) (mo
 		c.finishSync(generation, model.SyncFailed, "request could not be sent")
 		return model.SyncState{}, fmt.Errorf("request older history: %w", err)
 	}
-	state, _ := c.SyncSnapshot()
 	return state, nil
-}
-
-func buildRecentConversationsRequest(conversations, messages uint32) *waE2E.Message {
-	return &waE2E.Message{
-		ProtocolMessage: &waE2E.ProtocolMessage{
-			Type: waE2E.ProtocolMessage_PEER_DATA_OPERATION_REQUEST_MESSAGE.Enum(),
-			PeerDataOperationRequestMessage: &waE2E.PeerDataOperationRequestMessage{
-				PeerDataOperationRequestType: waE2E.PeerDataOperationRequestType_RECENT_CONVERSATIONS_ON_DEMAND_REQUEST.Enum(),
-				RecentConversationsOnDemandRequest: &waE2E.PeerDataOperationRequestMessage_RecentConversationsOnDemandRequest{
-					ConversationCount:       &conversations,
-					MessagesPerConversation: &messages,
-				},
-			},
-		},
-	}
 }
 
 func (c *Client) historyImported(sync *events.HistorySync, stats historyStats) {
@@ -265,18 +396,11 @@ func (c *Client) historyImportFailed(sync *events.HistorySync, _ error) {
 // syncEventRelevantLocked reports whether a chunk answers the active request.
 // Unrelated bootstrap chunks are still imported but do not alter sync state.
 func (c *Client) syncEventRelevantLocked(sync *events.HistorySync) bool {
-	if c.syncActive == nil || sync == nil || sync.Data == nil {
+	if c.syncActive == nil || c.syncActive.Kind != model.SyncHistory || sync == nil || sync.Data == nil {
 		return false
 	}
-	expected := waHistorySync.HistorySync_ON_DEMAND
-	if c.syncActive.Kind == model.SyncRecent {
-		expected = waHistorySync.HistorySync_RECENT_CONVERSATIONS_ON_DEMAND
-	}
-	if sync.Data.GetSyncType() != expected {
+	if sync.Data.GetSyncType() != waHistorySync.HistorySync_ON_DEMAND {
 		return false
-	}
-	if c.syncActive.Kind == model.SyncRecent {
-		return true
 	}
 	for _, conv := range sync.Data.GetConversations() {
 		jid, err := types.ParseJID(conv.GetID())

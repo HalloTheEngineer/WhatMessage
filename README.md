@@ -134,10 +134,11 @@ whatmessage-ui
 - The UI is launched via `systemd-run --user` so restarting the daemon does
   not kill the window.
 
-### History and quoted replies
+### Chat sync and quoted replies
 
-- **Sync recent chats** explicitly asks the paired phone for up to 25 recent
-  conversations with one message each. It is not run automatically.
+- **Sync chat list** explicitly refreshes saved-contact and joined-group
+  metadata. It downloads no messages and is never run automatically. Existing
+  chats keep their local unread, mute, pin, archive, and preview state.
 - **Load older messages** requests up to 50 messages before the oldest local
   message in the open chat. Repeat the action to page further back. A chat needs
   at least one local message to anchor the request.
@@ -148,6 +149,12 @@ whatmessage-ui
 - Right-click a message and choose **Reply** to send a real quoted reply. The
   original protobuf payload is kept privately for messages stored after this
   feature was enabled; older rows fall back to their stored text.
+
+The local API exposes these operations as `POST /v1/sync/directory` (no
+parameters), `POST /v1/sync/history` with `{"chat": "<jid>", "count": 50}`
+(`count` is 1–50), and `DELETE /v1/sync` to cancel. `GET /v1/events` reports
+their lifecycle as `sync` SSE events. `POST /v1/messages` accepts an optional
+`replyTo` message ID for a quoted reply.
 
 ### Privacy
 

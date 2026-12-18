@@ -73,6 +73,11 @@ type Client struct {
 	syncGeneration uint64
 	syncTimeout    *time.Timer
 	syncQuiet      *time.Timer
+	syncCancel     context.CancelFunc
+
+	directoryMu      sync.Mutex
+	directoryClosing bool
+	directoryWG      sync.WaitGroup
 }
 
 // New opens the encrypted SQLite store and prepares the WhatsApp client.
@@ -182,10 +187,14 @@ func (c *Client) Run(ctx context.Context) error {
 // Close disconnects and releases the store. It is safe to call more than once.
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
+		c.directoryMu.Lock()
+		c.directoryClosing = true
+		c.directoryMu.Unlock()
 		c.cancelSync("service stopped")
 		if c.cancel != nil {
 			c.cancel()
 		}
+		c.directoryWG.Wait()
 		if c.persist != nil {
 			c.persist.wg.Wait()
 		}

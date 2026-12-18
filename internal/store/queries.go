@@ -26,19 +26,76 @@ type ChatFilter struct {
 	Offset   int
 }
 
+type chatUpsertMode uint8
+
+const (
+	chatUpsertLive chatUpsertMode = iota
+	chatUpsertHistory
+	chatUpsertDirectory
+)
+
 // UpsertChat inserts or updates live chat metadata. Unread state and message
 // previews are owned by the message pipeline and are never reset by metadata.
 func (s *Store) UpsertChat(ctx context.Context, chat model.Chat) error {
-	return s.upsertChat(ctx, chat, false)
+	return s.upsertChat(ctx, chat, chatUpsertLive)
 }
 
 // ImportChat inserts history metadata without allowing an older sync to
 // overwrite newer local names, flags, unread state, or previews.
 func (s *Store) ImportChat(ctx context.Context, chat model.Chat) error {
-	return s.upsertChat(ctx, chat, true)
+	return s.upsertChat(ctx, chat, chatUpsertHistory)
 }
 
-func (s *Store) upsertChat(ctx context.Context, chat model.Chat, history bool) error {
+// UpsertDirectoryChats transactionally refreshes contact/group names while
+// preserving local mute, pin, archive, unread, and preview state. It returns
+// the stored rows so callers can publish the preserved local state.
+func (s *Store) UpsertDirectoryChats(ctx context.Context, chats []model.Chat) ([]model.Chat, error) {
+	byJID := make(map[string]model.Chat, len(chats))
+	order := make([]string, 0, len(chats))
+	for _, chat := range chats {
+		chat.JID = strings.TrimSpace(chat.JID)
+		if _, exists := byJID[chat.JID]; !exists {
+			order = append(order, chat.JID)
+		}
+		byJID[chat.JID] = chat
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin directory sync: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, jid := range order {
+		if err := upsertChatExec(ctx, tx, byJID[jid], chatUpsertDirectory); err != nil {
+			return nil, err
+		}
+	}
+	stored := make([]model.Chat, 0, len(order))
+	for _, jid := range order {
+		row := tx.QueryRowContext(ctx, `SELECT jid, name, phone, is_group, muted_until, pinned, archived,
+			unread_count, last_message_at, last_message_id, last_message_preview,
+			last_message_sender, created_at, updated_at FROM chats WHERE jid = ?`, jid)
+		chat, err := scanChat(row)
+		if err != nil {
+			return nil, fmt.Errorf("read directory chat: %w", err)
+		}
+		stored = append(stored, chat)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit directory sync: %w", err)
+	}
+	return stored, nil
+}
+
+type execContexter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (s *Store) upsertChat(ctx context.Context, chat model.Chat, mode chatUpsertMode) error {
+	return upsertChatExec(ctx, s.db, chat, mode)
+}
+
+func upsertChatExec(ctx context.Context, db execContexter, chat model.Chat, mode chatUpsertMode) error {
 	now := time.Now().UTC().UnixMilli()
 	chat.JID = strings.TrimSpace(chat.JID)
 	if chat.JID == "" {
@@ -71,13 +128,21 @@ func (s *Store) upsertChat(ctx context.Context, chat model.Chat, history bool) e
 		created_at = MIN(chats.created_at, excluded.created_at),
 		updated_at = MAX(chats.updated_at, excluded.updated_at)
 	`
-	if history {
+	switch mode {
+	case chatUpsertHistory:
 		conflict = `
 			name = CASE WHEN chats.name = '' AND excluded.name != '' THEN excluded.name ELSE chats.name END,
 			phone = CASE WHEN chats.phone = '' AND excluded.phone != '' THEN excluded.phone ELSE chats.phone END
 		`
+	case chatUpsertDirectory:
+		conflict = `
+			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+			phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE chats.phone END,
+			is_group = excluded.is_group,
+			updated_at = MAX(chats.updated_at, excluded.updated_at)
+		`
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 		INSERT INTO chats (jid, name, phone, is_group, muted_until, pinned, archived,
 			unread_count, last_message_at, last_message_id, last_message_preview,
 			last_message_sender, created_at, updated_at)

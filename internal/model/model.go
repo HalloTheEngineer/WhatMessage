@@ -103,15 +103,15 @@ type Connection struct {
 	Syncing   bool `json:"syncing"`
 }
 
-// SyncKind identifies the kind of history request in flight.
+// SyncKind identifies the kind of sync request in flight.
 type SyncKind string
 
 const (
-	SyncRecent  SyncKind = "recent"
-	SyncHistory SyncKind = "history"
+	SyncDirectory SyncKind = "directory"
+	SyncHistory   SyncKind = "history"
 )
 
-// SyncStatus describes the lifecycle of a history request.
+// SyncStatus describes the lifecycle of a sync request.
 type SyncStatus string
 
 const (
@@ -121,7 +121,7 @@ const (
 	SyncCancelled SyncStatus = "cancelled"
 )
 
-// SyncState is a snapshot of the single history request allowed at a time.
+// SyncState is a snapshot of the single sync request allowed at a time.
 type SyncState struct {
 	Kind      SyncKind   `json:"kind"`
 	ChatJID   string     `json:"chatJid,omitempty"`
@@ -141,6 +141,8 @@ var (
 	ErrNoHistoryAnchor = errors.New("no local message is available to anchor history sync")
 	// ErrNotConnected reports that WhatsApp cannot accept a request right now.
 	ErrNotConnected = errors.New("WhatsApp is not connected")
+	// ErrSyncUnavailable reports that local message storage is disabled.
+	ErrSyncUnavailable = errors.New("local message storage is not enabled")
 	// ErrInvalidSyncRequest reports invalid sync limits or anchors.
 	ErrInvalidSyncRequest = errors.New("invalid sync request")
 )
