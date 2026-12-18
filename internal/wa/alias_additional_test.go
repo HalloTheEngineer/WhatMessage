@@ -50,6 +50,28 @@ func TestCanonicalMessageJIDsPreservesGroupParticipants(t *testing.T) {
 	}
 }
 
+func TestHistoryRequestPayloadUsesLIDAlias(t *testing.T) {
+	c := aliasTestClient()
+	ctx := context.Background()
+	pn := types.NewJID("123", types.DefaultUserServer)
+	info := c.historyMessageInfo(ctx, pn, model.Message{ID: "anchor", FromMe: true, Timestamp: time.Now()})
+	request := c.client.BuildHistorySyncRequest(info, 5)
+	payload := request.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest()
+	if payload.GetChatJID() != "999@lid" {
+		t.Fatalf("wire chat JID = %q, want LID alias", payload.GetChatJID())
+	}
+	if payload.GetOldestMsgID() != "anchor" || payload.GetOnDemandMsgCount() != 5 || !payload.GetOldestMsgFromMe() {
+		t.Fatalf("history payload = %+v", payload)
+	}
+	if got := c.protocolJID(ctx, types.NewJID("999", types.HiddenUserServer)); got.String() != "999@lid" {
+		t.Fatalf("LID input changed on wire: %v", got)
+	}
+	group := types.NewJID("group", types.GroupServer)
+	if got := c.protocolJID(ctx, group); got != group {
+		t.Fatalf("group changed on wire: %v", got)
+	}
+}
+
 func TestChatSettingsMatchesAddressAliases(t *testing.T) {
 	c := aliasTestClient()
 	ctx := context.Background()

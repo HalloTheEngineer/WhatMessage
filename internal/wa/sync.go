@@ -318,6 +318,16 @@ func validDirectoryJID(jid types.JID) bool {
 		jid.Server != types.BroadcastServer && jid.Server != types.NewsletterServer
 }
 
+func (c *Client) historyMessageInfo(ctx context.Context, chat types.JID, oldest model.Message) *types.MessageInfo {
+	return &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat: c.protocolJID(ctx, chat), IsFromMe: oldest.FromMe, IsGroup: chat.Server == types.GroupServer,
+		},
+		ID:        types.MessageID(oldest.ID),
+		Timestamp: oldest.Timestamp,
+	}
+}
+
 // SyncHistory asks the primary phone for messages immediately before the
 // oldest message stored for chatJID.
 func (c *Client) SyncHistory(ctx context.Context, chatJID string, count int) (model.SyncState, error) {
@@ -353,19 +363,14 @@ func (c *Client) SyncHistory(ctx context.Context, chatJID string, count int) (mo
 	}
 	c.setSyncAliases(generation, aliases)
 	state, _ := c.SyncSnapshot()
-	info := &types.MessageInfo{
-		MessageSource: types.MessageSource{
-			Chat: chat, IsFromMe: oldest.FromMe, IsGroup: chat.Server == types.GroupServer,
-		},
-		ID:        types.MessageID(oldest.ID),
-		Timestamp: oldest.Timestamp,
-	}
+	info := c.historyMessageInfo(ctx, chat, oldest)
 	request := c.client.BuildHistorySyncRequest(info, count)
 	if _, err := c.client.SendPeerMessage(ctx, request); err != nil {
 		c.log.Error().Err(err).Msg("older history request failed")
 		c.finishSync(generation, model.SyncFailed, "request could not be sent")
 		return model.SyncState{}, fmt.Errorf("request older history: %w", err)
 	}
+	c.log.Info().Str("address_server", info.Chat.Server).Int("count", count).Msg("older history request sent")
 	return state, nil
 }
 

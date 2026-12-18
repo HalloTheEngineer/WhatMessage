@@ -292,7 +292,7 @@ func (c *Client) SendText(ctx context.Context, jidString, text, replyTo string) 
 	if err != nil {
 		return "", err
 	}
-	resp, err := c.client.SendMessage(ctx, jid, payload)
+	resp, err := c.client.SendMessage(ctx, c.protocolJID(ctx, jid), payload)
 	if err != nil {
 		return "", fmt.Errorf("send WhatsApp message: %w", err)
 	}
@@ -479,6 +479,19 @@ func (c *Client) handleEvent(evt any) {
 			c.enqueue(v)
 		}
 	case *events.HistorySync:
+		if c.syncRunning() {
+			conversations := v.Data.GetConversations()
+			messages := 0
+			for _, conversation := range conversations {
+				messages += len(conversation.GetMessages())
+			}
+			c.log.Info().
+				Str("sync_type", v.Data.GetSyncType().String()).
+				Uint32("progress", v.Data.GetProgress()).
+				Int("conversations", len(conversations)).
+				Int("messages", messages).
+				Msg("history sync chunk received")
+		}
 		if c.persist != nil {
 			c.persist.enqueueHistory(c.ctx, v)
 		}

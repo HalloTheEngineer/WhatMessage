@@ -17,6 +17,7 @@ import (
 // The returned quoted message is used for the local outgoing-message preview.
 func (c *Client) buildTextMessage(ctx context.Context, chat types.JID, text, replyTo string) (*waE2E.Message, *model.Message, error) {
 	chat = c.canonicalJID(ctx, chat)
+	wireChat := c.protocolJID(ctx, chat)
 	if replyTo == "" {
 		return &waE2E.Message{Conversation: proto.String(text)}, nil, nil
 	}
@@ -44,12 +45,12 @@ func (c *Client) buildTextMessage(ctx context.Context, chat types.JID, text, rep
 	}
 	contextInfo := &waE2E.ContextInfo{
 		StanzaID:      proto.String(quoted.ID),
-		RemoteJID:     proto.String(chat.ToNonAD().String()),
+		RemoteJID:     proto.String(wireChat.ToNonAD().String()),
 		QuotedMessage: quotedPayload,
 	}
 	participant := quoted.SenderJID
 	if chat.Server != types.GroupServer {
-		participant = c.canonicalJIDString(ctx, participant)
+		participant = c.protocolJIDString(ctx, participant)
 	}
 	if participant != "" {
 		contextInfo.Participant = proto.String(participant)

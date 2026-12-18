@@ -85,7 +85,7 @@ func TestBuildTextMessageGroupAndLegacyQuote(t *testing.T) {
 	}
 }
 
-func TestBuildTextMessageCanonicalizesLegacyDirectParticipant(t *testing.T) {
+func TestBuildTextMessageUsesWireAliasForLegacyDirectQuote(t *testing.T) {
 	const (
 		chatJID = "123@s.whatsapp.net"
 		alias   = "999@lid"
@@ -99,9 +99,9 @@ func TestBuildTextMessageCanonicalizesLegacyDirectParticipant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	participant := message.GetExtendedTextMessage().GetContextInfo().GetParticipant()
-	if participant != chatJID {
-		t.Fatalf("participant = %q, want %q", participant, chatJID)
+	contextInfo := message.GetExtendedTextMessage().GetContextInfo()
+	if contextInfo.GetParticipant() != alias || contextInfo.GetRemoteJID() != alias {
+		t.Fatalf("context = %+v, want wire alias %q", contextInfo, alias)
 	}
 }
 

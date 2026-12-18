@@ -70,6 +70,29 @@ func (c *Client) canonicalJIDString(ctx context.Context, raw string) string {
 	return c.canonicalJID(ctx, jid).String()
 }
 
+// protocolJID returns the address form used in WhatsApp protocol payloads.
+// Local state remains canonical; a known LID is preferred on the wire for
+// primary-phone history requests and quoted-message context.
+func (c *Client) protocolJID(ctx context.Context, jid types.JID) types.JID {
+	jid = c.canonicalJID(ctx, jid)
+	if jid.Server != types.DefaultUserServer {
+		return jid
+	}
+	alternate := c.alternateJID(ctx, jid)
+	if alternate.IsEmpty() || alternate.User == "" {
+		return jid
+	}
+	return alternate
+}
+
+func (c *Client) protocolJIDString(ctx context.Context, raw string) string {
+	jid, err := types.ParseJID(strings.TrimSpace(raw))
+	if err != nil || jid.IsEmpty() {
+		return raw
+	}
+	return c.protocolJID(ctx, jid).String()
+}
+
 // CanonicalChat resolves a control API chat identifier to its stored form.
 func (c *Client) CanonicalChat(ctx context.Context, raw string) (string, error) {
 	jid, err := types.ParseJID(strings.TrimSpace(raw))
