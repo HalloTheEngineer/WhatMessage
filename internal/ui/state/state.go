@@ -66,6 +66,9 @@ func (l *ChatList) Chats() []model.Chat {
 		if c.Archived && !l.showArchived {
 			continue
 		}
+		if !c.IsConversation && q == "" {
+			continue
+		}
 		if q != "" && !strings.Contains(strings.ToLower(c.Name), q) &&
 			!strings.Contains(strings.ToLower(c.Phone), q) &&
 			!strings.Contains(strings.ToLower(c.JID), q) {
@@ -77,8 +80,13 @@ func (l *ChatList) Chats() []model.Chat {
 		if out[i].Pinned != out[j].Pinned {
 			return out[i].Pinned
 		}
-		if !out[i].LastMessageAt.Equal(out[j].LastMessageAt) {
-			return out[i].LastMessageAt.After(out[j].LastMessageAt)
+		leftActivity, rightActivity := out[i].ActivityAt(), out[j].ActivityAt()
+		if !leftActivity.Equal(rightActivity) {
+			return leftActivity.After(rightActivity)
+		}
+		leftName, rightName := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if leftName != rightName {
+			return leftName < rightName
 		}
 		return out[i].JID < out[j].JID
 	})
@@ -99,6 +107,9 @@ func (l *ChatList) UnreadTotal() int {
 	defer l.mu.RUnlock()
 	total := 0
 	for _, c := range l.chats {
+		if !c.IsConversation {
+			continue
+		}
 		if !c.Archived || l.showArchived {
 			total += c.UnreadCount
 		}

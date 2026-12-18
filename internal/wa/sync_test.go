@@ -16,11 +16,13 @@ import (
 )
 
 type recordingSink struct {
-	states []model.SyncState
+	states       []model.SyncState
+	messageCalls int
+	chatCalls    int
 }
 
-func (s *recordingSink) MessageStored(context.Context, model.Message, bool) {}
-func (s *recordingSink) ChatStored(context.Context, model.Chat)             {}
+func (s *recordingSink) MessageStored(context.Context, model.Message, bool) { s.messageCalls++ }
+func (s *recordingSink) ChatStored(context.Context, model.Chat)             { s.chatCalls++ }
 func (s *recordingSink) SyncChanged(_ context.Context, state model.SyncState) {
 	s.states = append(s.states, state)
 }

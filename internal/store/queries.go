@@ -20,10 +20,11 @@ const (
 
 // ChatFilter narrows the chat list.
 type ChatFilter struct {
-	Query    string
-	Archived *bool
-	Limit    int
-	Offset   int
+	Query            string
+	Archived         *bool
+	IncludeDirectory bool
+	Limit            int
+	Offset           int
 }
 
 type chatUpsertMode uint8
@@ -32,6 +33,7 @@ const (
 	chatUpsertLive chatUpsertMode = iota
 	chatUpsertHistory
 	chatUpsertDirectory
+	chatUpsertRecent
 )
 
 // UpsertChat inserts or updates live chat metadata. Unread state and message
@@ -46,10 +48,19 @@ func (s *Store) ImportChat(ctx context.Context, chat model.Chat) error {
 	return s.upsertChat(ctx, chat, chatUpsertHistory)
 }
 
-// UpsertDirectoryChats transactionally refreshes contact/group names while
-// preserving local mute, pin, archive, unread, and preview state. It returns
-// the stored rows so callers can publish the preserved local state.
+// UpsertDirectoryChats refreshes contact/group names without promoting rows
+// to conversations or resetting local state.
 func (s *Store) UpsertDirectoryChats(ctx context.Context, chats []model.Chat) ([]model.Chat, error) {
+	return s.upsertChatBatch(ctx, chats, chatUpsertDirectory)
+}
+
+// UpsertRecentChats updates server conversation membership and activity while
+// preserving local mute, pin, archive, unread, and preview state.
+func (s *Store) UpsertRecentChats(ctx context.Context, chats []model.Chat) ([]model.Chat, error) {
+	return s.upsertChatBatch(ctx, chats, chatUpsertRecent)
+}
+
+func (s *Store) upsertChatBatch(ctx context.Context, chats []model.Chat, mode chatUpsertMode) ([]model.Chat, error) {
 	byJID := make(map[string]model.Chat, len(chats))
 	order := make([]string, 0, len(chats))
 	for _, chat := range chats {
@@ -62,11 +73,11 @@ func (s *Store) UpsertDirectoryChats(ctx context.Context, chats []model.Chat) ([
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, fmt.Errorf("begin directory sync: %w", err)
+		return nil, fmt.Errorf("begin chat batch: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, jid := range order {
-		if err := upsertChatExec(ctx, tx, byJID[jid], chatUpsertDirectory); err != nil {
+		if err := upsertChatExec(ctx, tx, byJID[jid], mode); err != nil {
 			return nil, err
 		}
 	}
@@ -74,15 +85,15 @@ func (s *Store) UpsertDirectoryChats(ctx context.Context, chats []model.Chat) ([
 	for _, jid := range order {
 		row := tx.QueryRowContext(ctx, `SELECT jid, name, phone, is_group, muted_until, pinned, archived,
 			unread_count, last_message_at, last_message_id, last_message_preview,
-			last_message_sender, created_at, updated_at FROM chats WHERE jid = ?`, jid)
+			last_message_sender, created_at, updated_at, is_conversation, last_activity_at FROM chats WHERE jid = ?`, jid)
 		chat, err := scanChat(row)
 		if err != nil {
-			return nil, fmt.Errorf("read directory chat: %w", err)
+			return nil, fmt.Errorf("read chat batch: %w", err)
 		}
 		stored = append(stored, chat)
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit directory sync: %w", err)
+		return nil, fmt.Errorf("commit chat batch: %w", err)
 	}
 	return stored, nil
 }
@@ -125,6 +136,8 @@ func upsertChatExec(ctx context.Context, db execContexter, chat model.Chat, mode
 			THEN excluded.last_message_preview ELSE chats.last_message_preview END,
 		last_message_sender = CASE WHEN excluded.last_message_at >= chats.last_message_at AND excluded.last_message_sender != ''
 			THEN excluded.last_message_sender ELSE chats.last_message_sender END,
+		is_conversation = MAX(chats.is_conversation, excluded.is_conversation),
+		last_activity_at = MAX(chats.last_activity_at, excluded.last_activity_at),
 		created_at = MIN(chats.created_at, excluded.created_at),
 		updated_at = MAX(chats.updated_at, excluded.updated_at)
 	`
@@ -132,7 +145,9 @@ func upsertChatExec(ctx context.Context, db execContexter, chat model.Chat, mode
 	case chatUpsertHistory:
 		conflict = `
 			name = CASE WHEN chats.name = '' AND excluded.name != '' THEN excluded.name ELSE chats.name END,
-			phone = CASE WHEN chats.phone = '' AND excluded.phone != '' THEN excluded.phone ELSE chats.phone END
+			phone = CASE WHEN chats.phone = '' AND excluded.phone != '' THEN excluded.phone ELSE chats.phone END,
+			is_conversation = MAX(chats.is_conversation, excluded.is_conversation),
+			last_activity_at = MAX(chats.last_activity_at, excluded.last_activity_at)
 		`
 	case chatUpsertDirectory:
 		conflict = `
@@ -141,18 +156,33 @@ func upsertChatExec(ctx context.Context, db execContexter, chat model.Chat, mode
 			is_group = excluded.is_group,
 			updated_at = MAX(chats.updated_at, excluded.updated_at)
 		`
+	case chatUpsertRecent:
+		conflict = `
+			name = CASE
+				WHEN excluded.name = '' THEN chats.name
+				WHEN chats.is_group OR excluded.is_group THEN excluded.name
+				WHEN chats.name = '' THEN excluded.name
+				ELSE chats.name
+			END,
+			phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE chats.phone END,
+			is_group = excluded.is_group,
+			is_conversation = MAX(chats.is_conversation, excluded.is_conversation),
+			last_activity_at = MAX(chats.last_activity_at, excluded.last_activity_at),
+			updated_at = MAX(chats.updated_at, excluded.updated_at)
+		`
 	}
 	_, err := db.ExecContext(ctx, `
 		INSERT INTO chats (jid, name, phone, is_group, muted_until, pinned, archived,
 			unread_count, last_message_at, last_message_id, last_message_preview,
-			last_message_sender, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			last_message_sender, created_at, updated_at, is_conversation, last_activity_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(jid) DO UPDATE SET
 	`+conflict,
 		chat.JID, chat.Name, chat.Phone, boolInt(chat.IsGroup), timeToMilli(chat.MutedUntil),
 		boolInt(chat.Pinned), boolInt(chat.Archived), chat.UnreadCount,
 		timeToMilli(chat.LastMessageAt), chat.LastMessageID, chat.LastMessagePreview,
 		chat.LastMessageSender, created.UnixMilli(), updated.UnixMilli(),
+		boolInt(chat.IsConversation), timeToMilli(chat.LastActivityAt),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert chat: %w", err)
@@ -160,7 +190,8 @@ func upsertChatExec(ctx context.Context, db execContexter, chat model.Chat, mode
 	return nil
 }
 
-// Chats returns chats ordered by pinned, then most recent message.
+// Chats returns conversations by default, ordered by pinned then effective activity.
+// IncludeDirectory also returns saved contacts and groups for search.
 func (s *Store) Chats(ctx context.Context, filter ChatFilter) ([]model.Chat, error) {
 	limit := filter.Limit
 	if limit <= 0 {
@@ -175,9 +206,12 @@ func (s *Store) Chats(ctx context.Context, filter ChatFilter) ([]model.Chat, err
 	}
 	query := `SELECT jid, name, phone, is_group, muted_until, pinned, archived,
 		unread_count, last_message_at, last_message_id, last_message_preview,
-		last_message_sender, created_at, updated_at FROM chats`
+		last_message_sender, created_at, updated_at, is_conversation, last_activity_at FROM chats`
 	var args []any
 	var where []string
+	if !filter.IncludeDirectory {
+		where = append(where, "is_conversation = 1")
+	}
 	if filter.Archived != nil {
 		where = append(where, "archived = ?")
 		args = append(args, boolInt(*filter.Archived))
@@ -190,7 +224,7 @@ func (s *Store) Chats(ctx context.Context, filter ChatFilter) ([]model.Chat, err
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
-	query += " ORDER BY pinned DESC, last_message_at DESC, jid ASC LIMIT ? OFFSET ?"
+	query += " ORDER BY pinned DESC, MAX(last_activity_at, last_message_at) DESC, name COLLATE NOCASE ASC, jid ASC LIMIT ? OFFSET ?"
 	args = append(args, limit, offset)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -215,7 +249,7 @@ func (s *Store) Chats(ctx context.Context, filter ChatFilter) ([]model.Chat, err
 func (s *Store) Chat(ctx context.Context, jid string) (model.Chat, bool, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT jid, name, phone, is_group, muted_until, pinned, archived,
 		unread_count, last_message_at, last_message_id, last_message_preview,
-		last_message_sender, created_at, updated_at FROM chats WHERE jid = ?`, jid)
+		last_message_sender, created_at, updated_at, is_conversation, last_activity_at FROM chats WHERE jid = ?`, jid)
 	chat, err := scanChat(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Chat{}, false, nil
@@ -538,6 +572,8 @@ func updatePreviewTx(ctx context.Context, tx *sql.Tx, msg model.Message, increme
 			last_message_preview = CASE WHEN ? THEN ? ELSE last_message_preview END,
 			last_message_sender = CASE WHEN ? THEN ? ELSE last_message_sender END,
 			unread_count = CASE WHEN ? THEN unread_count + 1 ELSE unread_count END,
+			is_conversation = 1,
+			last_activity_at = MAX(last_activity_at, ?),
 			updated_at = ?
 		WHERE jid = ?
 	`,
@@ -545,7 +581,7 @@ func updatePreviewTx(ctx context.Context, tx *sql.Tx, msg model.Message, increme
 		boolInt(newer), msg.ID,
 		boolInt(newer), preview(msg),
 		boolInt(newer), msg.SenderName,
-		boolInt(incrementUnread), time.Now().UTC().UnixMilli(), msg.ChatJID,
+		boolInt(incrementUnread), ts, time.Now().UTC().UnixMilli(), msg.ChatJID,
 	)
 	if err != nil {
 		return false, fmt.Errorf("update chat preview: %w", err)
@@ -595,19 +631,21 @@ type scanner interface {
 
 func scanChat(row scanner) (model.Chat, error) {
 	var c model.Chat
-	var muted, lastAt, created, updated int64
-	var isGroup, pinned, archived int
+	var muted, lastAt, created, updated, lastActivity int64
+	var isGroup, pinned, archived, isConversation int
 	err := row.Scan(&c.JID, &c.Name, &c.Phone, &isGroup, &muted, &pinned, &archived,
 		&c.UnreadCount, &lastAt, &c.LastMessageID, &c.LastMessagePreview,
-		&c.LastMessageSender, &created, &updated)
+		&c.LastMessageSender, &created, &updated, &isConversation, &lastActivity)
 	if err != nil {
 		return model.Chat{}, fmt.Errorf("scan chat: %w", err)
 	}
 	c.IsGroup = intBool(isGroup)
+	c.IsConversation = intBool(isConversation)
 	c.Pinned = intBool(pinned)
 	c.Archived = intBool(archived)
 	c.MutedUntil = timeFromMilli(muted)
 	c.LastMessageAt = timeFromMilli(lastAt)
+	c.LastActivityAt = timeFromMilli(lastActivity)
 	c.CreatedAt = timeFromMilli(created)
 	c.UpdatedAt = timeFromMilli(updated)
 	return c, nil

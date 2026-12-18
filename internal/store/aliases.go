@@ -82,10 +82,10 @@ func mergeChatAliasTx(ctx context.Context, tx *sql.Tx, alias, canonical string) 
 	if !canonicalExists {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO chats (jid, name, phone, is_group, muted_until, pinned, archived,
 			unread_count, last_message_at, last_message_id, last_message_preview,
-			last_message_sender, created_at, updated_at)
+			last_message_sender, created_at, updated_at, is_conversation, last_activity_at)
 			SELECT ?, name, phone, is_group, muted_until, pinned, archived,
 			unread_count, last_message_at, last_message_id, last_message_preview,
-			last_message_sender, created_at, updated_at FROM chats WHERE jid = ?`, canonical, alias); err != nil {
+			last_message_sender, created_at, updated_at, is_conversation, last_activity_at FROM chats WHERE jid = ?`, canonical, alias); err != nil {
 			return false, fmt.Errorf("create canonical chat: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE messages SET chat_jid = ? WHERE chat_jid = ?", canonical, alias); err != nil {
@@ -180,6 +180,10 @@ func mergeChatAliasTx(ctx context.Context, tx *sql.Tx, alias, canonical string) 
 		canonicalChat.Phone = aliasChat.Phone
 	}
 	canonicalChat.IsGroup = canonicalChat.IsGroup || aliasChat.IsGroup
+	canonicalChat.IsConversation = canonicalChat.IsConversation || aliasChat.IsConversation
+	if aliasChat.LastActivityAt.After(canonicalChat.LastActivityAt) {
+		canonicalChat.LastActivityAt = aliasChat.LastActivityAt
+	}
 	if aliasChat.MutedUntil.After(canonicalChat.MutedUntil) {
 		canonicalChat.MutedUntil = aliasChat.MutedUntil
 	}
@@ -203,11 +207,13 @@ func mergeChatAliasTx(ctx context.Context, tx *sql.Tx, alias, canonical string) 
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE chats SET name = ?, phone = ?, is_group = ?, muted_until = ?,
 		pinned = ?, archived = ?, unread_count = ?, last_message_at = ?, last_message_id = ?,
-		last_message_preview = ?, last_message_sender = ?, created_at = ?, updated_at = ? WHERE jid = ?`,
+		last_message_preview = ?, last_message_sender = ?, created_at = ?, updated_at = ?,
+		is_conversation = ?, last_activity_at = ? WHERE jid = ?`,
 		canonicalChat.Name, canonicalChat.Phone, boolInt(canonicalChat.IsGroup), timeToMilli(canonicalChat.MutedUntil),
 		boolInt(canonicalChat.Pinned), boolInt(canonicalChat.Archived), canonicalChat.UnreadCount,
 		timeToMilli(canonicalChat.LastMessageAt), canonicalChat.LastMessageID, canonicalChat.LastMessagePreview,
-		canonicalChat.LastMessageSender, timeToMilli(canonicalChat.CreatedAt), timeToMilli(canonicalChat.UpdatedAt), canonical); err != nil {
+		canonicalChat.LastMessageSender, timeToMilli(canonicalChat.CreatedAt), timeToMilli(canonicalChat.UpdatedAt),
+		boolInt(canonicalChat.IsConversation), timeToMilli(canonicalChat.LastActivityAt), canonical); err != nil {
 		return false, fmt.Errorf("merge chat metadata: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM chats WHERE jid = ?", alias); err != nil {
@@ -219,7 +225,7 @@ func mergeChatAliasTx(ctx context.Context, tx *sql.Tx, alias, canonical string) 
 func chatRowTx(ctx context.Context, tx *sql.Tx, jid string) (model.Chat, error) {
 	row := tx.QueryRowContext(ctx, `SELECT jid, name, phone, is_group, muted_until, pinned, archived,
 		unread_count, last_message_at, last_message_id, last_message_preview,
-		last_message_sender, created_at, updated_at FROM chats WHERE jid = ?`, jid)
+		last_message_sender, created_at, updated_at, is_conversation, last_activity_at FROM chats WHERE jid = ?`, jid)
 	chat, err := scanChat(row)
 	if err != nil {
 		return model.Chat{}, err

@@ -35,6 +35,7 @@ type App struct {
 	sendButton        *qt.QPushButton
 	cancelReplyButton *qt.QPushButton
 	syncButton        *qt.QPushButton
+	recentButton      *qt.QPushButton
 	olderButton       *qt.QPushButton
 	header            *qt.QLabel
 	status            *qt.QLabel
@@ -93,8 +94,8 @@ func (a *App) buildWindow() {
 	sidebarLayout := qt.NewQVBoxLayout2()
 	sidebar.SetLayout(sidebarLayout.QLayout)
 	a.search = qt.NewQLineEdit2()
-	a.search.SetPlaceholderText("Search chats…")
-	a.search.SetAccessibleName("Search chats")
+	a.search.SetPlaceholderText("Search conversations and contacts…")
+	a.search.SetAccessibleName("Search conversations and contacts")
 	sidebarLayout.AddWidget(a.search.QWidget)
 	a.chatView = qt.NewQListView2()
 	a.chatView.SetAccessibleName("Chat list")
@@ -102,9 +103,13 @@ func (a *App) buildWindow() {
 	a.chatView.SetSelectionMode(qt.QAbstractItemView__SingleSelection)
 	sidebarLayout.AddWidget2(a.chatView.QWidget, 1)
 	a.syncButton = qt.NewQPushButton2()
-	a.syncButton.SetText("Sync chat list")
-	a.syncButton.SetAccessibleName("Sync contacts and groups without downloading messages")
+	a.syncButton.SetText("Sync directory")
+	a.syncButton.SetAccessibleName("Sync saved contacts and groups without downloading messages")
 	sidebarLayout.AddWidget(a.syncButton.QWidget)
+	a.recentButton = qt.NewQPushButton2()
+	a.recentButton.SetText("Sync conversations")
+	a.recentButton.SetAccessibleName("Sync recent conversations without downloading messages")
+	sidebarLayout.AddWidget(a.recentButton.QWidget)
 	splitter.AddWidget(sidebar)
 
 	// Conversation pane
@@ -169,6 +174,7 @@ func (a *App) wireSignals() {
 	})
 	a.sendButton.OnClicked(func() { a.sendCurrent() })
 	a.syncButton.OnClicked(func() { a.syncDirectory() })
+	a.recentButton.OnClicked(func() { a.syncRecent() })
 	a.olderButton.OnClicked(func() { a.loadOlder() })
 	a.cancelReplyButton.OnClicked(func() { a.setReply(nil) })
 	a.msgView.OnCustomContextMenuRequested(func(pos *qt.QPoint) {
@@ -201,7 +207,7 @@ func (a *App) refreshChats(ctx context.Context) error {
 	const pageSize = 200
 	var all []model.Chat
 	for offset := 0; ; {
-		chats, err := a.client.Chats(ctx, "", nil, pageSize, offset)
+		chats, err := a.client.ChatsIncludingDirectory(ctx, "", nil, pageSize, offset)
 		if err != nil {
 			return err
 		}
@@ -279,34 +285,57 @@ func (a *App) endSyncUI() {
 
 func (a *App) setSyncButtons(enabled bool) {
 	mainthread.Start(func() {
-		a.syncButton.SetEnabled(true)
+		a.syncButton.SetEnabled(enabled)
+		a.recentButton.SetEnabled(true)
 		a.olderButton.SetEnabled(enabled)
+		a.syncButton.SetText("Sync directory")
 		if enabled {
-			a.syncButton.SetText("Sync chat list")
+			a.recentButton.SetText("Sync conversations")
 		} else {
-			a.syncButton.SetText("Cancel sync")
+			a.recentButton.SetText("Cancel sync")
 		}
 	})
+}
+
+func (a *App) cancelActiveSync() {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := a.client.CancelSync(ctx); err != nil {
+			a.setStatus(fmt.Sprintf("Cancel failed: %v", err))
+			return
+		}
+		a.endSyncUI()
+		a.setStatus("Sync cancelled")
+	}()
+}
+
+func (a *App) syncRecent() {
+	a.mu.Lock()
+	active := a.syncActive
+	a.mu.Unlock()
+	if active {
+		a.cancelActiveSync()
+		return
+	}
+	if !a.beginSyncUI() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := a.client.SyncRecent(ctx, 0); err != nil {
+			a.endSyncUI()
+			a.setStatus(fmt.Sprintf("Sync failed: %v", err))
+		}
+	}()
 }
 
 func (a *App) syncDirectory() {
 	a.mu.Lock()
 	active := a.syncActive
 	a.mu.Unlock()
-	if active {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if err := a.client.CancelSync(ctx); err != nil {
-				a.setStatus(fmt.Sprintf("Cancel failed: %v", err))
-				return
-			}
-			a.endSyncUI()
-			a.setStatus("Sync cancelled")
-		}()
-		return
-	}
-	if !a.beginSyncUI() {
+	if active || !a.beginSyncUI() {
 		return
 	}
 	go func() {
@@ -389,9 +418,12 @@ func (a *App) syncFinished(state model.SyncState) {
 				}
 			}
 		}
-		if state.Kind == model.SyncDirectory {
-			a.setStatus(fmt.Sprintf("Chat list updated: %d contacts and groups; no messages downloaded", state.Chats))
-		} else {
+		switch state.Kind {
+		case model.SyncDirectory:
+			a.setStatus(fmt.Sprintf("Directory updated: %d contacts and groups; no messages downloaded", state.Chats))
+		case model.SyncRecent:
+			a.setStatus(fmt.Sprintf("Conversations updated: %d chats; no messages downloaded", state.Chats))
+		default:
 			a.setStatus(fmt.Sprintf("Sync complete: %d chats, %d new messages", state.Chats, state.Messages))
 		}
 	}()
@@ -521,7 +553,10 @@ func (a *App) handleEvent(evt model.Event) {
 			a.mu.Unlock()
 			a.setSyncButtons(false)
 			label := "Syncing contacts and groups…"
-			if syncState.Kind == model.SyncHistory {
+			switch syncState.Kind {
+			case model.SyncRecent:
+				label = "Syncing conversations…"
+			case model.SyncHistory:
 				label = "Loading older messages…"
 			}
 			if syncState.Progress > 0 && syncState.Progress < 100 {

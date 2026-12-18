@@ -107,8 +107,8 @@ func TestChatFilterAndMarkRead(t *testing.T) {
 	ctx := context.Background()
 	archived := true
 	for _, c := range []model.Chat{
-		{JID: "1@s.whatsapp.net", Name: "Alice", UnreadCount: 3},
-		{JID: "2@g.us", Name: "Team", IsGroup: true, Archived: true},
+		{JID: "1@s.whatsapp.net", Name: "Alice", IsConversation: true, UnreadCount: 3},
+		{JID: "2@g.us", Name: "Team", IsGroup: true, IsConversation: true, Archived: true},
 	} {
 		if err := s.UpsertChat(ctx, c); err != nil {
 			t.Fatal(err)

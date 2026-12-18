@@ -479,6 +479,10 @@ func (c *Client) handleEvent(evt any) {
 			c.enqueue(v)
 		}
 	case *events.HistorySync:
+		if !c.shouldImportHistory(v) {
+			c.log.Debug().Msg("ignoring unsolicited recent conversation chunk")
+			break
+		}
 		if c.syncRunning() {
 			conversations := v.Data.GetConversations()
 			messages := 0

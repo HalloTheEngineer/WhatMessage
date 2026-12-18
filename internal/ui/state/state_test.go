@@ -11,9 +11,9 @@ func TestChatListSortAndFilter(t *testing.T) {
 	l := NewChatList()
 	now := time.Now()
 	l.SetChats([]model.Chat{
-		{JID: "b", Name: "Beta", LastMessageAt: now},
-		{JID: "a", Name: "Alpha", LastMessageAt: now.Add(-time.Hour), Pinned: true},
-		{JID: "c", Name: "Archived", Archived: true, LastMessageAt: now.Add(time.Hour)},
+		{JID: "b", Name: "Beta", IsConversation: true, LastMessageAt: now},
+		{JID: "a", Name: "Alpha", IsConversation: true, LastMessageAt: now.Add(-time.Hour), Pinned: true},
+		{JID: "c", Name: "Archived", IsConversation: true, Archived: true, LastMessageAt: now.Add(time.Hour)},
 	})
 	chats := l.Chats()
 	if len(chats) != 2 || chats[0].JID != "a" || chats[1].JID != "b" {
@@ -33,8 +33,8 @@ func TestChatListSortAndFilter(t *testing.T) {
 
 func TestChatListUpsertAndUnread(t *testing.T) {
 	l := NewChatList()
-	l.Upsert(model.Chat{JID: "a", Name: "A", UnreadCount: 2})
-	l.Upsert(model.Chat{JID: "a", Name: "A2", UnreadCount: 5})
+	l.Upsert(model.Chat{JID: "a", Name: "A", IsConversation: true, UnreadCount: 2})
+	l.Upsert(model.Chat{JID: "a", Name: "A2", IsConversation: true, UnreadCount: 5})
 	if total := l.UnreadTotal(); total != 5 {
 		t.Fatalf("unread = %d", total)
 	}

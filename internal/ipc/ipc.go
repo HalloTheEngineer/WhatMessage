@@ -61,6 +61,11 @@ type ReadRequest struct {
 	Chat string `json:"chat"`
 }
 
+// SyncRecentRequest bounds an explicit metadata-only recent-conversation request.
+type SyncRecentRequest struct {
+	Conversations uint32 `json:"conversations"`
+}
+
 // SyncHistoryRequest anchors an older-message request to a chat.
 type SyncHistoryRequest struct {
 	Chat  string `json:"chat"`
@@ -94,8 +99,17 @@ func (c *Client) Health(ctx context.Context) (Health, error) {
 	return out, err
 }
 
-// Chats lists chats with optional filtering.
+// Chats lists actual conversations with optional filtering.
 func (c *Client) Chats(ctx context.Context, query string, archived *bool, limit, offset int) ([]model.Chat, error) {
+	return c.chats(ctx, query, archived, limit, offset, false)
+}
+
+// ChatsIncludingDirectory also lists saved contacts and groups for search.
+func (c *Client) ChatsIncludingDirectory(ctx context.Context, query string, archived *bool, limit, offset int) ([]model.Chat, error) {
+	return c.chats(ctx, query, archived, limit, offset, true)
+}
+
+func (c *Client) chats(ctx context.Context, query string, archived *bool, limit, offset int, includeDirectory bool) ([]model.Chat, error) {
 	q := url.Values{}
 	if query != "" {
 		q.Set("query", query)
@@ -106,6 +120,9 @@ func (c *Client) Chats(ctx context.Context, query string, archived *bool, limit,
 		} else {
 			q.Set("archived", "false")
 		}
+	}
+	if includeDirectory {
+		q.Set("includeDirectory", "true")
 	}
 	if limit > 0 {
 		q.Set("limit", fmt.Sprint(limit))
@@ -142,6 +159,13 @@ func (c *Client) Send(ctx context.Context, chat, text, replyTo string) (string, 
 // MarkRead marks a chat as read.
 func (c *Client) MarkRead(ctx context.Context, chat string) error {
 	return c.post(ctx, "/v1/read", ReadRequest{Chat: chat}, nil)
+}
+
+// SyncRecent requests recent-conversation metadata without downloading messages.
+func (c *Client) SyncRecent(ctx context.Context, conversations uint32) (model.SyncState, error) {
+	var out model.SyncState
+	err := c.post(ctx, "/v1/sync/recent", SyncRecentRequest{Conversations: conversations}, &out)
+	return out, err
 }
 
 // SyncDirectory refreshes contacts and joined groups without downloading messages.

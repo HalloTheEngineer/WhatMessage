@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -146,12 +147,75 @@ func evtBody(evt *events.Message) string {
 	return body
 }
 
+// importRecentMetadata stores only conversation membership, names, and activity.
+// Message bodies, unread counts, previews, and local flags are never imported.
+func (w *persistWorker) importRecentMetadata(ctx context.Context, sync *events.HistorySync) (historyStats, error) {
+	var stats historyStats
+	for _, conv := range sync.Data.GetConversations() {
+		jid, err := types.ParseJID(conv.GetID())
+		if err != nil || jid.IsEmpty() {
+			continue
+		}
+		jid = w.client.canonicalJID(ctx, jid.ToNonAD())
+		if jid == types.StatusBroadcastJID || jid.Server == types.BroadcastServer || jid.Server == types.NewsletterServer {
+			continue
+		}
+		name := conv.GetName()
+		if name == "" {
+			name = conv.GetDisplayName()
+		}
+		if name == "" {
+			existing, found, err := w.store.Chat(ctx, jid.String())
+			if err != nil {
+				return stats, fmt.Errorf("load conversation name: %w", err)
+			}
+			if !found || existing.Name == "" {
+				name = displayJID(jid)
+			}
+		}
+		chat := model.Chat{
+			JID: jid.String(), Name: name, IsGroup: jid.Server == types.GroupServer,
+			IsConversation: true, LastActivityAt: historyActivity(conv),
+		}
+		if !chat.IsGroup {
+			chat.Phone = jid.User
+		}
+		stored, err := w.store.UpsertRecentChats(ctx, []model.Chat{chat})
+		if err != nil {
+			return stats, fmt.Errorf("import recent conversation: %w", err)
+		}
+		stats.chats++
+		if w.sink != nil && len(stored) == 1 {
+			w.sink.ChatStored(ctx, stored[0])
+		}
+	}
+	return stats, nil
+}
+
+func historyActivity(conv *waHistorySync.Conversation) time.Time {
+	value := conv.GetLastMsgTimestamp()
+	if value == 0 {
+		value = conv.GetConversationTimestamp()
+	}
+	if value == 0 {
+		return time.Time{}
+	}
+	// Phone payloads have used both seconds and milliseconds for these fields.
+	if value >= 100_000_000_000 {
+		return time.UnixMilli(int64(value)).UTC()
+	}
+	return time.Unix(int64(value), 0).UTC()
+}
+
 // importHistory persists one history-sync chunk in batches. It never creates
 // notifications and never overwrites newer live messages or local unread state.
 func (w *persistWorker) importHistory(ctx context.Context, sync *events.HistorySync) (historyStats, error) {
 	var stats historyStats
 	if sync == nil || sync.Data == nil {
 		return stats, nil
+	}
+	if sync.Data.GetSyncType() == waHistorySync.HistorySync_RECENT_CONVERSATIONS_ON_DEMAND {
+		return w.importRecentMetadata(ctx, sync)
 	}
 	for _, conv := range sync.Data.GetConversations() {
 		jid, err := types.ParseJID(conv.GetID())

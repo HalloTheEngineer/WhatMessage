@@ -136,25 +136,38 @@ whatmessage-ui
 
 ### Chat sync and quoted replies
 
-- **Sync chat list** explicitly refreshes saved-contact and joined-group
+- The main list contains actual conversations only. Searching also includes
+  saved contacts and joined groups; a live message promotes a directory entry
+  to a conversation. Pinned conversations appear first, followed by effective
+  server/local activity with stable name and JID tie-breaking.
+- **Sync directory** explicitly refreshes saved-contact and joined-group
   metadata. It downloads no messages and is never run automatically. Existing
   chats keep their local unread, mute, pin, archive, and preview state.
+- **Sync conversations** explicitly requests up to 50 recent conversations
+  (maximum 100) with zero messages per conversation. It imports only membership,
+  names, and activity—never message bodies, unread counts, previews, or local
+  flags—and preserves saved direct-chat names. Phone support for this metadata-
+  only response is not yet verified; if no compatible response arrives, the
+  request reports a timeout and the directory remains available for search.
 - **Load older messages** requests up to 50 messages before the oldest local
   message in the open chat. Repeat the action to page further back. A chat needs
   at least one local message to anchor the request.
-- While a request is active, the same button becomes **Cancel sync**. Progress,
-  completion, and errors appear below the composer.
+- While a request is active, **Sync conversations** becomes **Cancel sync**.
+  Progress, completion, and errors appear below the composer.
 - Imported history is insert-only: it does not overwrite newer local messages,
   increment unread counts, send read receipts, or create notifications.
 - Right-click a message and choose **Reply** to send a real quoted reply. The
   original protobuf payload is kept privately for messages stored after this
   feature was enabled; older rows fall back to their stored text.
 
-The local API exposes these operations as `POST /v1/sync/directory` (no
-parameters), `POST /v1/sync/history` with `{"chat": "<jid>", "count": 50}`
-(`count` is 1–50), and `DELETE /v1/sync` to cancel. `GET /v1/events` reports
-their lifecycle as `sync` SSE events. `POST /v1/messages` accepts an optional
-`replyTo` message ID for a quoted reply.
+The local API exposes these operations as `POST /v1/sync/recent` with
+`{"conversations": 50}` (1–100; zero selects the default), `POST /v1/sync/directory`
+(no parameters), `POST /v1/sync/history` with `{"chat": "<jid>", "count": 50}`
+(`count` is 1–50), and `DELETE /v1/sync` to cancel. `GET /v1/chats` returns
+conversations by default; `GET /v1/chats?includeDirectory=true` also returns
+directory entries for search. `GET /v1/events` reports sync lifecycle as `sync`
+SSE events. `POST /v1/messages` accepts an optional `replyTo` message ID for a
+quoted reply.
 
 ### Privacy
 

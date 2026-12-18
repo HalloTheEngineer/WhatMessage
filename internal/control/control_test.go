@@ -14,16 +14,18 @@ import (
 )
 
 type fakeMessenger struct {
-	sent           []string
-	replies        []string
-	sendErr        error
-	syncErr        error
-	connected      bool
-	directoryCalls int
-	historyChat    string
-	historyCount   int
-	cancelled      int
-	canonicalMap   map[string]string
+	sent                []string
+	replies             []string
+	sendErr             error
+	syncErr             error
+	connected           bool
+	directoryCalls      int
+	recentCalls         int
+	recentConversations uint32
+	historyChat         string
+	historyCount        int
+	cancelled           int
+	canonicalMap        map[string]string
 }
 
 func (f *fakeMessenger) SendText(ctx context.Context, jid, text, replyTo string) (string, error) {
@@ -40,6 +42,13 @@ func (f *fakeMessenger) CanonicalChat(ctx context.Context, raw string) (string, 
 	}
 	return raw, nil
 }
+
+func (f *fakeMessenger) SyncRecent(ctx context.Context, conversations uint32) (model.SyncState, error) {
+	f.recentCalls++
+	f.recentConversations = conversations
+	return model.SyncState{Kind: model.SyncRecent, Status: model.SyncRunning}, f.syncErr
+}
+
 func (f *fakeMessenger) SyncDirectory(ctx context.Context) (model.SyncState, error) {
 	f.directoryCalls++
 	return model.SyncState{Kind: model.SyncDirectory, Status: model.SyncRunning}, f.syncErr
@@ -81,7 +90,7 @@ func testServer(t *testing.T) (*Server, *store.Store, *fakeMessenger, string) {
 func TestHealthAndChats(t *testing.T) {
 	_, st, _, socket := testServer(t)
 	ctx := context.Background()
-	if err := st.UpsertChat(ctx, model.Chat{JID: "1@s.whatsapp.net", Name: "Alice", UnreadCount: 2}); err != nil {
+	if err := st.UpsertChat(ctx, model.Chat{JID: "1@s.whatsapp.net", Name: "Alice", IsConversation: true, UnreadCount: 2}); err != nil {
 		t.Fatal(err)
 	}
 	client := ipc.NewClient(socket)

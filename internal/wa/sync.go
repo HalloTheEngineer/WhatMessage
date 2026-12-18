@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -18,9 +19,11 @@ import (
 
 const (
 	// Primary-phone history responses can take several minutes on real accounts.
-	syncResponseTimeout = 5 * time.Minute
-	syncQuietPeriod     = 15 * time.Second
-	maxHistoryPageSize  = 50
+	syncResponseTimeout        = 5 * time.Minute
+	syncQuietPeriod            = 15 * time.Second
+	maxHistoryPageSize         = 50
+	defaultRecentConversations = 50
+	maxRecentConversations     = 100
 )
 
 // CancelSync cancels the active request, if any.
@@ -146,6 +149,61 @@ func (c *Client) publishSync(state model.SyncState) {
 		ctx = context.Background()
 	}
 	sink.SyncChanged(ctx, state)
+}
+
+// shouldImportHistory prevents unsolicited recent-conversation chunks from
+// changing the local list. Other history chunks retain their existing behavior.
+func (c *Client) shouldImportHistory(sync *events.HistorySync) bool {
+	if sync == nil || sync.Data == nil || sync.Data.GetSyncType() != waHistorySync.HistorySync_RECENT_CONVERSATIONS_ON_DEMAND {
+		return true
+	}
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	return c.syncActive != nil && c.syncActive.Kind == model.SyncRecent
+}
+
+// SyncRecent explicitly requests recent-conversation metadata without messages.
+func (c *Client) SyncRecent(ctx context.Context, conversations uint32) (model.SyncState, error) {
+	if conversations == 0 {
+		conversations = defaultRecentConversations
+	}
+	if conversations > maxRecentConversations {
+		return model.SyncState{}, fmt.Errorf("%w: recent conversation limit must be between 1 and %d", model.ErrInvalidSyncRequest, maxRecentConversations)
+	}
+	if c.messages == nil {
+		return model.SyncState{}, model.ErrSyncUnavailable
+	}
+	if !c.IsConnected() {
+		return model.SyncState{}, model.ErrNotConnected
+	}
+	generation, _, err := c.beginSync(model.SyncRecent, "")
+	if err != nil {
+		return model.SyncState{}, err
+	}
+	state, _ := c.SyncSnapshot()
+	if _, err := c.client.SendPeerMessage(ctx, buildRecentConversationsRequest(conversations)); err != nil {
+		c.log.Error().Err(err).Msg("recent conversation request failed")
+		c.finishSync(generation, model.SyncFailed, "request could not be sent")
+		return model.SyncState{}, fmt.Errorf("request recent conversations: %w", err)
+	}
+	c.log.Info().Uint32("conversations", conversations).Msg("recent conversation metadata request sent")
+	return state, nil
+}
+
+func buildRecentConversationsRequest(conversations uint32) *waE2E.Message {
+	messages := uint32(0)
+	return &waE2E.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_PEER_DATA_OPERATION_REQUEST_MESSAGE.Enum(),
+			PeerDataOperationRequestMessage: &waE2E.PeerDataOperationRequestMessage{
+				PeerDataOperationRequestType: waE2E.PeerDataOperationRequestType_RECENT_CONVERSATIONS_ON_DEMAND_REQUEST.Enum(),
+				RecentConversationsOnDemandRequest: &waE2E.PeerDataOperationRequestMessage_RecentConversationsOnDemandRequest{
+					ConversationCount:       &conversations,
+					MessagesPerConversation: &messages,
+				},
+			},
+		},
+	}
 }
 
 // SyncDirectory refreshes the chat list from saved contacts and joined-group
@@ -417,10 +475,13 @@ func (c *Client) historyImportFailed(sync *events.HistorySync, _ error) {
 // syncEventRelevantLocked reports whether a chunk answers the active request.
 // Unrelated bootstrap chunks are still imported but do not alter sync state.
 func (c *Client) syncEventRelevantLocked(sync *events.HistorySync) bool {
-	if c.syncActive == nil || c.syncActive.Kind != model.SyncHistory || sync == nil || sync.Data == nil {
+	if c.syncActive == nil || sync == nil || sync.Data == nil {
 		return false
 	}
-	if sync.Data.GetSyncType() != waHistorySync.HistorySync_ON_DEMAND {
+	if c.syncActive.Kind == model.SyncRecent {
+		return sync.Data.GetSyncType() == waHistorySync.HistorySync_RECENT_CONVERSATIONS_ON_DEMAND
+	}
+	if c.syncActive.Kind != model.SyncHistory || sync.Data.GetSyncType() != waHistorySync.HistorySync_ON_DEMAND {
 		return false
 	}
 	for _, conv := range sync.Data.GetConversations() {

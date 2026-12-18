@@ -143,4 +143,29 @@ func TestMergeChatAliasesCreatesMissingCanonicalChat(t *testing.T) {
 	if _, found, _ := s.Chat(ctx, alias); found {
 		t.Fatal("alias remains")
 	}
+	if !chat.IsConversation || chat.LastActivityAt.IsZero() {
+		t.Fatalf("canonical conversation metadata = %+v", chat)
+	}
+}
+
+func TestMergeChatAliasesPreservesConversationActivity(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	canonical := "123@s.whatsapp.net"
+	alias := "123@lid"
+	older := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	newer := older.Add(2 * time.Hour)
+	if err := s.UpsertChat(ctx, model.Chat{JID: canonical, Name: "Canonical", LastActivityAt: older}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertChat(ctx, model.Chat{JID: alias, Name: "Alias", IsConversation: true, LastActivityAt: newer}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MergeChatAliases(ctx, map[string]string{alias: canonical}); err != nil {
+		t.Fatal(err)
+	}
+	chat, found, err := s.Chat(ctx, canonical)
+	if err != nil || !found || !chat.IsConversation || !chat.LastActivityAt.Equal(newer) {
+		t.Fatalf("merged conversation = %+v, found=%v err=%v", chat, found, err)
+	}
 }

@@ -38,12 +38,14 @@ const (
 	StatusFailed    Status = "failed"
 )
 
-// Chat is one conversation visible in the native UI.
+// Chat is one conversation or saved-directory entry visible in the native UI.
 type Chat struct {
 	JID                string    `json:"jid"`
 	Name               string    `json:"name"`
 	Phone              string    `json:"phone"`
 	IsGroup            bool      `json:"isGroup"`
+	IsConversation     bool      `json:"isConversation"`
+	LastActivityAt     time.Time `json:"lastActivityAt,omitempty"`
 	MutedUntil         time.Time `json:"mutedUntil,omitempty"`
 	Pinned             bool      `json:"pinned"`
 	Archived           bool      `json:"archived"`
@@ -59,6 +61,14 @@ type Chat struct {
 // Muted reports whether the chat is currently muted at the given time.
 func (c Chat) Muted(at time.Time) bool {
 	return !c.MutedUntil.IsZero() && at.Before(c.MutedUntil)
+}
+
+// ActivityAt returns the newest server or local activity used for ordering.
+func (c Chat) ActivityAt() time.Time {
+	if c.LastActivityAt.After(c.LastMessageAt) {
+		return c.LastActivityAt
+	}
+	return c.LastMessageAt
 }
 
 // Message is one stored WhatsApp message.
@@ -108,6 +118,7 @@ type Connection struct {
 type SyncKind string
 
 const (
+	SyncRecent    SyncKind = "recent"
 	SyncDirectory SyncKind = "directory"
 	SyncHistory   SyncKind = "history"
 )

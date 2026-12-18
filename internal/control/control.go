@@ -25,6 +25,7 @@ import (
 type Messenger interface {
 	SendText(ctx context.Context, jid, text, replyTo string) (string, error)
 	CanonicalChat(ctx context.Context, jid string) (string, error)
+	SyncRecent(ctx context.Context, conversations uint32) (model.SyncState, error)
 	SyncDirectory(ctx context.Context) (model.SyncState, error)
 	SyncHistory(ctx context.Context, chat string, count int) (model.SyncState, error)
 	CancelSync()
@@ -95,6 +96,7 @@ func (s *Server) Serve(ctx context.Context, socketPath string) error {
 	mux.HandleFunc("GET /v1/messages", s.handleMessages)
 	mux.HandleFunc("POST /v1/messages", s.handleSend)
 	mux.HandleFunc("POST /v1/read", s.handleRead)
+	mux.HandleFunc("POST /v1/sync/recent", s.handleSyncRecent)
 	mux.HandleFunc("POST /v1/sync/directory", s.handleSyncDirectory)
 	mux.HandleFunc("POST /v1/sync/history", s.handleSyncHistory)
 	mux.HandleFunc("DELETE /v1/sync", s.handleSyncCancel)
@@ -147,6 +149,14 @@ func (s *Server) handleChats(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		filter.Archived = &v
+	}
+	if raw := q.Get("includeDirectory"); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_query", "includeDirectory must be true or false")
+			return
+		}
+		filter.IncludeDirectory = v
 	}
 	chats, err := s.store.Chats(r.Context(), filter)
 	if err != nil {
@@ -214,6 +224,23 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, ipc.SendResponse{ID: id})
+}
+
+func (s *Server) handleSyncRecent(w http.ResponseWriter, r *http.Request) {
+	var req ipc.SyncRecentRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		return
+	}
+	if s.messenger == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "WhatsApp is not available")
+		return
+	}
+	state, err := s.messenger.SyncRecent(r.Context(), req.Conversations)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, state)
 }
 
 func (s *Server) handleSyncDirectory(w http.ResponseWriter, r *http.Request) {
