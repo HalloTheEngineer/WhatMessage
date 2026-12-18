@@ -17,7 +17,8 @@ import (
 )
 
 const (
-	syncResponseTimeout = 2 * time.Minute
+	// Primary-phone history responses can take several minutes on real accounts.
+	syncResponseTimeout = 5 * time.Minute
 	syncQuietPeriod     = 15 * time.Second
 	maxHistoryPageSize  = 50
 )
