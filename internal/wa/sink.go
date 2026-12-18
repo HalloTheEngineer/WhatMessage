@@ -23,12 +23,12 @@ func (s *uiSink) MessageStored(ctx context.Context, msg model.Message, inserted 
 	if s.publisher == nil {
 		return
 	}
-	s.publisher.Publish(model.Event{Type: model.EventMessage, Data: msg})
+	s.publisher.Publish(model.NewEvent(model.EventMessage, msg))
 }
 
 func (s *uiSink) ChatStored(ctx context.Context, chat model.Chat) {
 	if s.publisher == nil {
 		return
 	}
-	s.publisher.Publish(model.Event{Type: model.EventChat, Data: chat})
+	s.publisher.Publish(model.NewEvent(model.EventChat, chat))
 }

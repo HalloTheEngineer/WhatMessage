@@ -262,31 +262,26 @@ func (a *App) watchEvents(ctx context.Context) {
 func (a *App) handleEvent(evt model.Event) {
 	switch evt.Type {
 	case model.EventChat:
-		chat, ok := evt.Data.(model.Chat)
-		if !ok {
-			if m, ok2 := evt.Data.(map[string]any); ok2 {
-				chat = chatFromMap(m)
-			} else {
-				return
-			}
+		var chat model.Chat
+		if err := evt.DecodeData(&chat); err != nil {
+			return
 		}
 		a.chatState.Upsert(chat)
 		mainthread.Start(func() { a.chatModel.Refresh() })
 	case model.EventMessage:
-		msg, ok := evt.Data.(model.Message)
-		if !ok {
-			if m, ok2 := evt.Data.(map[string]any); ok2 {
-				msg = messageFromMap(m)
-			} else {
-				return
-			}
+		var msg model.Message
+		if err := evt.DecodeData(&msg); err != nil {
+			return
 		}
 		if a.convState.ApplyMessage(msg) {
 			mainthread.Start(func() { a.msgModel.Refresh() })
 		}
 		_ = a.refreshChats(context.Background())
 	case model.EventConnection:
-		// Connection state changes are reflected on the next refresh.
+		var conn model.Connection
+		if err := evt.DecodeData(&conn); err == nil && !conn.Connected {
+			a.setStatus("WhatsApp disconnected")
+		}
 	}
 }
 
@@ -321,52 +316,4 @@ func (a *App) Close() {
 	if a.cancel != nil {
 		a.cancel()
 	}
-}
-
-// Minimal map decoders for SSE payloads (encoding/json decodes Data as any).
-func chatFromMap(m map[string]any) model.Chat {
-	var c model.Chat
-	c.JID, _ = m["jid"].(string)
-	c.Name, _ = m["name"].(string)
-	c.Phone, _ = m["phone"].(string)
-	c.IsGroup, _ = m["isGroup"].(bool)
-	c.Pinned, _ = m["pinned"].(bool)
-	c.Archived, _ = m["archived"].(bool)
-	if n, ok := m["unreadCount"].(float64); ok {
-		c.UnreadCount = int(n)
-	}
-	c.LastMessagePreview, _ = m["lastMessagePreview"].(string)
-	c.LastMessageSender, _ = m["lastMessageSender"].(string)
-	if s, ok := m["lastMessageAt"].(string); ok {
-		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			c.LastMessageAt = t
-		}
-	}
-	return c
-}
-
-func messageFromMap(m map[string]any) model.Message {
-	var msg model.Message
-	msg.ChatJID, _ = m["chatJid"].(string)
-	msg.ID, _ = m["id"].(string)
-	msg.SenderJID, _ = m["senderJid"].(string)
-	msg.SenderName, _ = m["senderName"].(string)
-	msg.Body, _ = m["body"].(string)
-	msg.QuoteID, _ = m["quoteId"].(string)
-	msg.QuoteBody, _ = m["quoteBody"].(string)
-	msg.FromMe, _ = m["fromMe"].(bool)
-	msg.Read, _ = m["read"].(bool)
-	msg.Revoked, _ = m["revoked"].(bool)
-	if s, ok := m["kind"].(string); ok {
-		msg.Kind = model.Kind(s)
-	}
-	if s, ok := m["status"].(string); ok {
-		msg.Status = model.Status(s)
-	}
-	if s, ok := m["timestamp"].(string); ok {
-		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			msg.Timestamp = t
-		}
-	}
-	return msg
 }

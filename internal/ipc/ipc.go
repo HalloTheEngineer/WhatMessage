@@ -243,13 +243,7 @@ func readSSE(ctx context.Context, body io.Reader, out chan<- model.Event) error 
 		eventType = ""
 		var evt model.Event
 		if err := json.Unmarshal([]byte(raw), &evt); err != nil {
-			// Some servers send the type only in the SSE field; accept a bare
-			// data payload by wrapping it.
-			var payload json.RawMessage
-			if err2 := json.Unmarshal([]byte(raw), &payload); err2 != nil {
-				return fmt.Errorf("decode event: %w", err)
-			}
-			evt = model.Event{Type: model.EventType(typ), Data: payload}
+			return fmt.Errorf("decode event: %w", err)
 		}
 		if evt.Type == "" {
 			evt.Type = model.EventType(typ)

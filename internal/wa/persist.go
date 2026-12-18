@@ -147,10 +147,8 @@ func (w *persistWorker) importHistory(ctx context.Context, sync *events.HistoryS
 			if len(batch) == 0 {
 				return
 			}
-			for _, msg := range batch {
-				if _, err := w.store.UpsertMessage(ctx, msg); err != nil {
-					w.client.log.Warn().Err(err).Str("chat", jid.String()).Msg("failed to import history message")
-				}
+			if _, err := w.store.UpsertMessages(ctx, batch); err != nil {
+				w.client.log.Warn().Err(err).Str("chat", jid.String()).Msg("failed to import history batch")
 			}
 			batch = batch[:0]
 		}

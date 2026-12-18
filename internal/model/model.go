@@ -2,7 +2,10 @@
 // control API and the native UI. It has no transport or framework dependencies.
 package model
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Kind describes the display category of a message.
 type Kind string
@@ -106,8 +109,26 @@ const (
 	EventSync       EventType = "sync"
 )
 
-// Event is one live update. Data is decoded according to Type.
+// Event is one live update. Data is raw JSON decoded according to Type.
 type Event struct {
-	Type EventType   `json:"type"`
-	Data interface{} `json:"data"`
+	Type EventType       `json:"type"`
+	Data json.RawMessage `json:"data"`
+}
+
+// NewEvent constructs an Event, marshalling data to JSON. It panics on a
+// marshal error, which only happens for unsupported types (a programming error).
+func NewEvent(typ EventType, data any) Event {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		panic("model.NewEvent: " + err.Error())
+	}
+	return Event{Type: typ, Data: raw}
+}
+
+// DecodeData unmarshals the event payload into out.
+func (e Event) DecodeData(out any) error {
+	if len(e.Data) == 0 {
+		return nil
+	}
+	return json.Unmarshal(e.Data, out)
 }

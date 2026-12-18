@@ -19,12 +19,12 @@ type fakeMessenger struct {
 	connected bool
 }
 
-func (f *fakeMessenger) SendText(ctx context.Context, jid, text string) error {
+func (f *fakeMessenger) SendText(ctx context.Context, jid, text string) (string, error) {
 	if f.sendErr != nil {
-		return f.sendErr
+		return "", f.sendErr
 	}
 	f.sent = append(f.sent, jid+":"+text)
-	return nil
+	return "test-message-id", nil
 }
 func (f *fakeMessenger) IsConnected() bool { return f.connected }
 
@@ -155,7 +155,7 @@ func TestEventsStream(t *testing.T) {
 		t.Fatal("timed out waiting for connection event")
 	}
 
-	srv.Publish(model.Event{Type: model.EventChat, Data: model.Chat{JID: "1@s.whatsapp.net", Name: "Alice"}})
+	srv.Publish(model.NewEvent(model.EventChat, model.Chat{JID: "1@s.whatsapp.net", Name: "Alice"}))
 	select {
 	case evt := <-events:
 		if evt.Type != model.EventChat {
@@ -178,7 +178,7 @@ func TestSlowSubscriberDropped(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < 10; i++ {
-			srv.Publish(model.Event{Type: model.EventMessage})
+			srv.Publish(model.NewEvent(model.EventMessage, model.Message{}))
 		}
 		close(done)
 	}()

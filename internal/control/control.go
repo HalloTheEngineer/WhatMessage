@@ -23,7 +23,7 @@ import (
 
 // Messenger sends messages through WhatsApp.
 type Messenger interface {
-	SendText(ctx context.Context, jid, text string) error
+	SendText(ctx context.Context, jid, text string) (string, error)
 	IsConnected() bool
 }
 
@@ -188,12 +188,12 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "WhatsApp is not available")
 		return
 	}
-	if err := s.messenger.SendText(r.Context(), req.Chat, req.Text); err != nil {
+	id, err := s.messenger.SendText(r.Context(), req.Chat, req.Text)
+	if err != nil {
 		writeError(w, http.StatusBadGateway, "send_failed", "message could not be sent")
 		return
 	}
-	// The live event will carry the stored message; return accepted immediately.
-	writeJSON(w, http.StatusAccepted, ipc.SendResponse{ID: ""})
+	writeJSON(w, http.StatusAccepted, ipc.SendResponse{ID: id})
 }
 
 func (s *Server) handleRead(w http.ResponseWriter, r *http.Request) {
@@ -215,7 +215,7 @@ func (s *Server) handleRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if chat, found, err := s.store.Chat(r.Context(), req.Chat); err == nil && found {
-		s.Publish(model.Event{Type: model.EventChat, Data: chat})
+		s.Publish(model.NewEvent(model.EventChat, chat))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -247,7 +247,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if s.conn != nil {
 		conn = s.conn.Connection()
 	}
-	_ = writeSSE(w, model.Event{Type: model.EventConnection, Data: conn})
+	_ = writeSSE(w, model.NewEvent(model.EventConnection, conn))
 	flusher.Flush()
 
 	keepalive := time.NewTicker(20 * time.Second)

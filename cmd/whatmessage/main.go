@@ -139,7 +139,8 @@ func runService(args []string) int {
 	}
 	notifications.SetStatus(statusStore)
 	notifications.SetReplyHandler(func(ctx context.Context, target notify.Target, text string) error {
-		return client.SendText(ctx, target.ChatJID, text)
+		_, err := client.SendText(ctx, target.ChatJID, text)
+		return err
 	})
 
 	go notifications.Run(ctx)

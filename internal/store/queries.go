@@ -253,6 +253,88 @@ func (s *Store) UpsertMessage(ctx context.Context, msg model.Message) (bool, err
 	return inserted, nil
 }
 
+// UpsertMessages stores a batch of messages in one transaction. It is used
+// for history import where per-message transactions would be too slow.
+// Returns the number of newly inserted messages.
+func (s *Store) UpsertMessages(ctx context.Context, messages []model.Message) (int, error) {
+	if len(messages) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin batch upsert: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	inserted := 0
+	for _, msg := range messages {
+		if msg.ChatJID == "" || msg.ID == "" {
+			continue
+		}
+		if msg.Kind == "" {
+			msg.Kind = model.KindText
+		}
+		if msg.Timestamp.IsZero() {
+			msg.Timestamp = time.Now().UTC()
+		}
+		now := time.Now().UTC().UnixMilli()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO chats (jid, name, created_at, updated_at, last_message_at) VALUES (?, '', ?, ?, ?) ON CONFLICT(jid) DO NOTHING`,
+			msg.ChatJID, now, now, msg.Timestamp.UnixMilli()); err != nil {
+			return inserted, fmt.Errorf("ensure chat: %w", err)
+		}
+		var exists int
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM messages WHERE chat_jid = ? AND id = ?", msg.ChatJID, msg.ID).Scan(&exists)
+		isNew := errors.Is(err, sql.ErrNoRows)
+		if err != nil && !isNew {
+			return inserted, fmt.Errorf("check message: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO messages (chat_jid, id, sender_jid, sender_name, timestamp, from_me,
+				kind, body, quote_id, quote_body, status, read, edited_at, revoked)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(chat_jid, id) DO UPDATE SET
+				sender_jid = excluded.sender_jid,
+				sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+				timestamp = excluded.timestamp, from_me = excluded.from_me, kind = excluded.kind,
+				body = excluded.body, quote_id = excluded.quote_id, quote_body = excluded.quote_body,
+				status = CASE WHEN excluded.status != '' THEN excluded.status ELSE messages.status END,
+				read = messages.read OR excluded.read, edited_at = excluded.edited_at,
+				revoked = messages.revoked OR excluded.revoked
+		`,
+			msg.ChatJID, msg.ID, msg.SenderJID, msg.SenderName, msg.Timestamp.UnixMilli(),
+			boolInt(msg.FromMe), string(msg.Kind), msg.Body, msg.QuoteID, msg.QuoteBody,
+			string(msg.Status), boolInt(msg.Read), msg.EditedAt.UnixMilli(), boolInt(msg.Revoked),
+		); err != nil {
+			return inserted, fmt.Errorf("upsert message: %w", err)
+		}
+		if isNew {
+			inserted++
+		}
+		// Update chat preview for the newest message in the batch.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE chats SET
+				last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
+				last_message_id = CASE WHEN ? > last_message_at THEN ? ELSE last_message_id END,
+				last_message_preview = CASE WHEN ? > last_message_at THEN ? ELSE last_message_preview END,
+				last_message_sender = CASE WHEN ? > last_message_at THEN ? ELSE last_message_sender END,
+				updated_at = ?
+			WHERE jid = ?
+		`,
+			msg.Timestamp.UnixMilli(), msg.Timestamp.UnixMilli(),
+			msg.Timestamp.UnixMilli(), msg.ID,
+			msg.Timestamp.UnixMilli(), preview(msg),
+			msg.Timestamp.UnixMilli(), msg.SenderName,
+			now, msg.ChatJID,
+		); err != nil {
+			return inserted, fmt.Errorf("update chat preview: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return inserted, fmt.Errorf("commit batch upsert: %w", err)
+	}
+	return inserted, nil
+}
+
 // Messages returns a page of messages for a chat, newest first. Before is an
 // opaque cursor from a previous page.
 func (s *Store) Messages(ctx context.Context, chatJID, before string, limit int) (model.Page, error) {

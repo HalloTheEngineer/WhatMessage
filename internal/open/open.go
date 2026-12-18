@@ -97,8 +97,11 @@ func findUIBinary() string {
 // launchDetached starts the UI outside the daemon's cgroup so a service
 // restart does not kill the window.
 func launchDetached(ctx context.Context, binary, chatJID string) error {
+	// Use a unique unit name so repeated clicks don't collide with a
+	// previous launch that is still starting.
+	unit := fmt.Sprintf("whatmessage-ui-%d", time.Now().UnixNano())
 	args := []string{"--user", "--collect", "--no-block",
-		"--unit=whatmessage-ui", "--", binary}
+		"--unit=" + unit, "--", binary}
 	if chatJID != "" {
 		args = append(args, "--chat", chatJID)
 	}

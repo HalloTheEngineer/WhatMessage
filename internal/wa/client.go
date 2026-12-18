@@ -243,22 +243,22 @@ func (c *Client) Connection() model.Connection {
 	}
 }
 
-// SendText sends an inline-reply message back to a chat.
-func (c *Client) SendText(ctx context.Context, jidString, text string) error {
+// SendText sends a text message to a chat and returns the WhatsApp message ID.
+func (c *Client) SendText(ctx context.Context, jidString, text string) (string, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return errors.New("reply is empty")
+		return "", errors.New("reply is empty")
 	}
 	if !c.client.IsConnected() {
-		return errors.New("WhatsApp is not connected")
+		return "", errors.New("WhatsApp is not connected")
 	}
 	jid, err := types.ParseJID(jidString)
 	if err != nil {
-		return fmt.Errorf("parse chat JID: %w", err)
+		return "", fmt.Errorf("parse chat JID: %w", err)
 	}
 	resp, err := c.client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(text)})
 	if err != nil {
-		return fmt.Errorf("send WhatsApp message: %w", err)
+		return "", fmt.Errorf("send WhatsApp message: %w", err)
 	}
 	// Persist outgoing messages immediately so the UI shows them without
 	// waiting for a server echo. The event handler will upsert the same ID.
@@ -288,7 +288,7 @@ func (c *Client) SendText(ctx context.Context, jidString, text string) error {
 			}
 		}
 	}
-	return nil
+	return resp.ID, nil
 }
 
 func (c *Client) pair(ctx context.Context) error {
