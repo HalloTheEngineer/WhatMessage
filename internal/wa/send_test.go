@@ -66,10 +66,11 @@ func TestBuildTextMessageQuotedReply(t *testing.T) {
 
 func TestBuildTextMessageGroupAndLegacyQuote(t *testing.T) {
 	group := "12345@g.us"
-	sender := "67890@s.whatsapp.net"
+	sender := "999@lid"
 	c := quoteTestClient(t, model.Message{
 		ChatJID: group, ID: "legacy", SenderJID: sender, Body: "legacy body",
 	})
+	c.client = aliasTestClient().client
 	chat, _ := types.ParseJID(group)
 	message, _, err := c.buildTextMessage(context.Background(), chat, "response", "legacy")
 	if err != nil {
@@ -81,6 +82,26 @@ func TestBuildTextMessageGroupAndLegacyQuote(t *testing.T) {
 	}
 	if contextInfo.GetQuotedMessage().GetConversation() != "legacy body" {
 		t.Fatalf("legacy quote = %+v", contextInfo.GetQuotedMessage())
+	}
+}
+
+func TestBuildTextMessageCanonicalizesLegacyDirectParticipant(t *testing.T) {
+	const (
+		chatJID = "123@s.whatsapp.net"
+		alias   = "999@lid"
+	)
+	c := quoteTestClient(t, model.Message{
+		ChatJID: chatJID, ID: "message-id", SenderJID: alias, Body: "original text",
+	})
+	c.client = aliasTestClient().client
+	chat, _ := types.ParseJID(chatJID)
+	message, _, err := c.buildTextMessage(context.Background(), chat, "response", "message-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	participant := message.GetExtendedTextMessage().GetContextInfo().GetParticipant()
+	if participant != chatJID {
+		t.Fatalf("participant = %q, want %q", participant, chatJID)
 	}
 }
 

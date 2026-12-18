@@ -16,6 +16,7 @@ import (
 // buildTextMessage constructs a plain text message or a real quoted reply.
 // The returned quoted message is used for the local outgoing-message preview.
 func (c *Client) buildTextMessage(ctx context.Context, chat types.JID, text, replyTo string) (*waE2E.Message, *model.Message, error) {
+	chat = c.canonicalJID(ctx, chat)
 	if replyTo == "" {
 		return &waE2E.Message{Conversation: proto.String(text)}, nil, nil
 	}
@@ -46,8 +47,12 @@ func (c *Client) buildTextMessage(ctx context.Context, chat types.JID, text, rep
 		RemoteJID:     proto.String(chat.ToNonAD().String()),
 		QuotedMessage: quotedPayload,
 	}
-	if quoted.SenderJID != "" {
-		contextInfo.Participant = proto.String(quoted.SenderJID)
+	participant := quoted.SenderJID
+	if chat.Server != types.GroupServer {
+		participant = c.canonicalJIDString(ctx, participant)
+	}
+	if participant != "" {
+		contextInfo.Participant = proto.String(participant)
 	}
 	return &waE2E.Message{
 		ExtendedTextMessage: &waE2E.ExtendedTextMessage{

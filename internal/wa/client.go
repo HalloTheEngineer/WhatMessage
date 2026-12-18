@@ -74,6 +74,7 @@ type Client struct {
 	syncTimeout    *time.Timer
 	syncQuiet      *time.Timer
 	syncCancel     context.CancelFunc
+	syncAliases    map[string]struct{}
 
 	directoryMu      sync.Mutex
 	directoryClosing bool
@@ -132,14 +133,25 @@ func (c *Client) SetNotifier(n Notifier) {
 
 // SetMessageStore enables local message persistence for the native UI. When
 // store is nil the client behaves exactly as before: notifications only.
-func (c *Client) SetMessageStore(s *store.Store, sink MessageSink) {
+func (c *Client) SetMessageStore(s *store.Store, sink MessageSink) error {
 	c.messages = s
 	c.sink = sink
 	if s == nil {
 		c.persist = nil
-		return
+		return nil
+	}
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.repairChatAliases(ctx, s); err != nil {
+		c.messages = nil
+		c.sink = nil
+		c.persist = nil
+		return fmt.Errorf("repair chat aliases: %w", err)
 	}
 	c.persist = newPersistWorker(c, s, sink)
+	return nil
 }
 
 // SetStatus wires the status snapshot store.
@@ -275,7 +287,7 @@ func (c *Client) SendText(ctx context.Context, jidString, text, replyTo string) 
 	if err != nil {
 		return "", fmt.Errorf("parse chat JID: %w", err)
 	}
-	jid = jid.ToNonAD()
+	jid = c.canonicalJID(ctx, jid.ToNonAD())
 	payload, quoted, err := c.buildTextMessage(ctx, jid, text, replyTo)
 	if err != nil {
 		return "", err
@@ -313,6 +325,7 @@ func (c *Client) SendText(ctx context.Context, jidString, text, replyTo string) 
 		if err != nil {
 			c.log.Warn().Err(err).Msg("failed to marshal outgoing message payload")
 		}
+		c.canonicalMessageJIDs(ctx, &msg)
 		inserted, err := c.messages.UpsertMessage(ctx, msg)
 		if err != nil {
 			c.log.Warn().Err(err).Msg("failed to store outgoing message")
@@ -552,7 +565,7 @@ func (c *Client) enqueue(evt *events.Message) {
 	if Ignorable(evt.Message) {
 		return
 	}
-	if c.cfg.IsIgnored(chat.String(), chat.User) {
+	if c.isIgnored(c.ctx, chat) {
 		return
 	}
 	select {
@@ -615,6 +628,10 @@ func (c *Client) processMessage(evt *events.Message) {
 		phone = phoneUser(evt.Info)
 	}
 
+	targetChat := c.canonicalJID(c.ctx, chat)
+	if phone == "" && !isGroup && targetChat.Server == types.DefaultUserServer {
+		phone = targetChat.User
+	}
 	n := notify.Notification{
 		Summary:          summary,
 		Body:             body,
@@ -624,7 +641,7 @@ func (c *Client) processMessage(evt *events.Message) {
 		EnableOpen:       c.cfg.Notifications.ClickToOpen,
 		Urgency:          c.cfg.UrgencyByte(),
 		Target: notify.Target{
-			ChatJID:  chat.String(),
+			ChatJID:  targetChat.String(),
 			ChatName: summary,
 			Phone:    phone,
 			IsGroup:  isGroup,
@@ -709,7 +726,7 @@ func (c *Client) isMuted(jid types.JID) bool {
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, 2*time.Second)
 	defer cancel()
-	settings, err := c.client.Store.ChatSettings.GetChatSettings(ctx, jid)
+	settings, err := c.chatSettings(ctx, jid)
 	if err != nil || !settings.Found {
 		return false
 	}

@@ -105,7 +105,16 @@ func (c *Client) finishSyncLocked(status model.SyncStatus, message string) model
 		c.syncCancel = nil
 	}
 	c.syncActive = nil
+	c.syncAliases = nil
 	return state
+}
+
+func (c *Client) setSyncAliases(generation uint64, aliases map[string]struct{}) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	if c.syncActive != nil && c.syncGeneration == generation {
+		c.syncAliases = aliases
+	}
 }
 
 func (c *Client) cancelSync(reason string) {
@@ -225,14 +234,19 @@ func (c *Client) fetchDirectoryChats(ctx context.Context) ([]model.Chat, error) 
 	if err != nil {
 		return nil, fmt.Errorf("list saved contacts: %w", err)
 	}
-	chats := buildDirectoryChats(contacts, groups)
+	groupedContacts := make(map[types.JID][]types.ContactInfo, len(contacts))
+	for jid, contact := range contacts {
+		canonical := c.canonicalJID(ctx, jid)
+		groupedContacts[canonical] = append(groupedContacts[canonical], contact)
+	}
+	chats := buildDirectoryChats(groupedContacts, groups)
 	if c.client.Store.ChatSettings != nil {
 		for i := range chats {
 			jid, err := types.ParseJID(chats[i].JID)
 			if err != nil {
 				return nil, fmt.Errorf("parse directory JID: %w", err)
 			}
-			settings, err := c.client.Store.ChatSettings.GetChatSettings(ctx, jid)
+			settings, err := c.chatSettings(ctx, jid)
 			if err != nil {
 				return nil, fmt.Errorf("load chat settings: %w", err)
 			}
@@ -250,9 +264,9 @@ func (c *Client) fetchDirectoryChats(ctx context.Context) ([]model.Chat, error) 
 	return chats, nil
 }
 
-func buildDirectoryChats(contacts map[types.JID]types.ContactInfo, groups []*types.GroupInfo) []model.Chat {
+func buildDirectoryChats(contacts map[types.JID][]types.ContactInfo, groups []*types.GroupInfo) []model.Chat {
 	byJID := make(map[string]model.Chat, len(contacts)+len(groups))
-	for jid, contact := range contacts {
+	for jid, contactList := range contacts {
 		jid = jid.ToNonAD()
 		if jid.Server == types.LegacyUserServer {
 			jid.Server = types.DefaultUserServer
@@ -260,7 +274,7 @@ func buildDirectoryChats(contacts map[types.JID]types.ContactInfo, groups []*typ
 		if !validDirectoryJID(jid) || jid.Server == types.GroupServer {
 			continue
 		}
-		name := bestContactName([]types.ContactInfo{contact})
+		name := bestContactName(contactList)
 		if name == "" {
 			name = displayJID(jid)
 		}
@@ -321,6 +335,8 @@ func (c *Client) SyncHistory(ctx context.Context, chatJID string, count int) (mo
 	if c.messages == nil {
 		return model.SyncState{}, model.ErrSyncUnavailable
 	}
+	aliases := c.chatAliases(ctx, chat.ToNonAD())
+	chat = c.canonicalJID(ctx, chat.ToNonAD())
 	oldest, err := c.messages.OldestMessage(ctx, chat.String())
 	if errors.Is(err, store.ErrNotFound) {
 		return model.SyncState{}, model.ErrNoHistoryAnchor
@@ -335,6 +351,7 @@ func (c *Client) SyncHistory(ctx context.Context, chatJID string, count int) (mo
 	if err != nil {
 		return model.SyncState{}, err
 	}
+	c.setSyncAliases(generation, aliases)
 	state, _ := c.SyncSnapshot()
 	info := &types.MessageInfo{
 		MessageSource: types.MessageSource{
@@ -402,7 +419,14 @@ func (c *Client) syncEventRelevantLocked(sync *events.HistorySync) bool {
 	}
 	for _, conv := range sync.Data.GetConversations() {
 		jid, err := types.ParseJID(conv.GetID())
-		if err == nil && jid.ToNonAD().String() == c.syncActive.ChatJID {
+		if err != nil {
+			continue
+		}
+		raw := jid.ToNonAD().String()
+		if raw == c.syncActive.ChatJID {
+			return true
+		}
+		if _, ok := c.syncAliases[raw]; ok {
 			return true
 		}
 	}

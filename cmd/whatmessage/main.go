@@ -129,7 +129,10 @@ func runService(args []string) int {
 		}
 		defer messages.Close()
 		controlServer := control.New(messages, client, client)
-		client.SetMessageStore(messages, wa.NewUISink(controlServer))
+		if err := client.SetMessageStore(messages, wa.NewUISink(controlServer)); err != nil {
+			logger.Error().Err(err).Msg("failed to initialize message store")
+			return 1
+		}
 		go func() {
 			if err := controlServer.Serve(ctx, paths.ControlSocket()); err != nil {
 				logger.Error().Err(err).Msg("control API stopped")

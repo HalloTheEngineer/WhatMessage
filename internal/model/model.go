@@ -91,6 +91,7 @@ type Cursor struct {
 
 // Page is a page of messages ordered newest first.
 type Page struct {
+	ChatJID  string    `json:"chatJid"`
 	Messages []Message `json:"messages"`
 	Before   string    `json:"before,omitempty"`
 	HasOlder bool      `json:"hasOlder"`

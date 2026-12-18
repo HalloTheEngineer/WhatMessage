@@ -413,7 +413,7 @@ func (s *Store) Messages(ctx context.Context, chatJID, before string, limit int)
 	if err := rows.Err(); err != nil {
 		return model.Page{}, fmt.Errorf("list messages: %w", err)
 	}
-	page := model.Page{HasOlder: len(messages) > limit}
+	page := model.Page{ChatJID: chatJID, HasOlder: len(messages) > limit}
 	if page.HasOlder {
 		messages = messages[:limit]
 	}

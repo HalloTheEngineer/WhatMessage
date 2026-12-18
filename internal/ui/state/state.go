@@ -142,6 +142,9 @@ func (c *Conversation) ChatJID() string {
 func (c *Conversation) SetPage(page model.Page) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if page.ChatJID != "" {
+		c.chatJID = page.ChatJID
+	}
 	c.messages = reverse(page.Messages)
 	c.before = page.Before
 	c.hasOlder = page.HasOlder
@@ -152,6 +155,9 @@ func (c *Conversation) SetPage(page model.Page) {
 func (c *Conversation) PrependOlder(page model.Page) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if page.ChatJID != "" && page.ChatJID != c.chatJID {
+		return
+	}
 	older := reverse(page.Messages)
 	seen := make(map[string]struct{}, len(c.messages))
 	for _, m := range c.messages {

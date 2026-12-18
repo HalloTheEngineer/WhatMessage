@@ -110,6 +110,7 @@ func (w *persistWorker) handle(ctx context.Context, evt *events.Message) {
 	mentionCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	msg.Body = w.client.resolveMentions(mentionCtx, evt.Message, msg.Body, false)
 	cancel()
+	w.client.canonicalMessageJIDs(ctx, &msg)
 
 	inserted, err := w.store.UpsertMessage(ctx, msg)
 	if err != nil {
@@ -157,7 +158,7 @@ func (w *persistWorker) importHistory(ctx context.Context, sync *events.HistoryS
 		if err != nil || jid.IsEmpty() {
 			continue
 		}
-		jid = jid.ToNonAD()
+		jid = w.client.canonicalJID(ctx, jid.ToNonAD())
 		if jid == types.StatusBroadcastJID || jid.Server == types.BroadcastServer || jid.Server == types.NewsletterServer {
 			continue
 		}
@@ -211,6 +212,7 @@ func (w *persistWorker) importHistory(ctx context.Context, sync *events.HistoryS
 			}
 			msg.SenderName = w.client.senderName(evt.Info)
 			msg.Body = w.client.resolveMentions(mentionCtx, evt.Message, msg.Body, false)
+			w.client.canonicalMessageJIDs(ctx, &msg)
 			// Newly imported messages are locally read. Existing live messages
 			// keep their state because history upserts are insert-only.
 			msg.Read = true

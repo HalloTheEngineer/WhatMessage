@@ -80,6 +80,27 @@ func TestSyncHistoryIgnoresUnrelatedChunks(t *testing.T) {
 	}
 }
 
+func TestSyncHistoryMatchesAddressAlias(t *testing.T) {
+	c := &Client{sink: &recordingSink{}, ctx: context.Background()}
+	canonical := "123@s.whatsapp.net"
+	alias := "999@lid"
+	generation, _, err := c.beginSync(model.SyncHistory, canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.setSyncAliases(generation, map[string]struct{}{canonical: {}, alias: {}})
+	c.historyImported(&events.HistorySync{Data: &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_ON_DEMAND.Enum(),
+		Progress: proto.Uint32(100),
+		Conversations: []*waHistorySync.Conversation{
+			{ID: proto.String(alias)},
+		},
+	}}, historyStats{messages: 2})
+	if _, active := c.SyncSnapshot(); active {
+		t.Fatal("alias response did not complete the request")
+	}
+}
+
 func TestCancelSync(t *testing.T) {
 	sink := &recordingSink{}
 	c := &Client{sink: sink, ctx: context.Background()}
@@ -133,17 +154,17 @@ func TestSyncValidationWithoutConnection(t *testing.T) {
 
 func TestBuildDirectoryChats(t *testing.T) {
 	created := time.Date(2025, 2, 3, 4, 5, 6, 0, time.UTC)
-	contacts := map[types.JID]types.ContactInfo{
-		types.NewJID("123", types.DefaultUserServer): {
+	contacts := map[types.JID][]types.ContactInfo{
+		types.NewJID("123", types.DefaultUserServer): {{
 			FullName: " Saved name ", PushName: "Push name",
-		},
-		types.NewJID("456", types.HiddenUserServer): {
+		}, {PushName: "Alias push name"}},
+		types.NewJID("456", types.HiddenUserServer): {{
 			PushName: "LID name",
-		},
-		types.NewJID("789", types.LegacyUserServer): {
+		}},
+		types.NewJID("789", types.LegacyUserServer): {{
 			FirstName: "Legacy",
-		},
-		types.StatusBroadcastJID: {PushName: "Status"},
+		}},
+		types.StatusBroadcastJID: {{PushName: "Status"}},
 	}
 	groups := []*types.GroupInfo{
 		{

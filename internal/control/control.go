@@ -24,6 +24,7 @@ import (
 // Messenger exposes the WhatsApp operations used by the control API.
 type Messenger interface {
 	SendText(ctx context.Context, jid, text, replyTo string) (string, error)
+	CanonicalChat(ctx context.Context, jid string) (string, error)
 	SyncDirectory(ctx context.Context) (model.SyncState, error)
 	SyncHistory(ctx context.Context, chat string, count int) (model.SyncState, error)
 	CancelSync()
@@ -158,6 +159,13 @@ func (s *Server) handleChats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ipc.ChatsResponse{Chats: chats})
 }
 
+func (s *Server) canonicalChat(ctx context.Context, raw string) (string, error) {
+	if s.messenger == nil {
+		return raw, nil
+	}
+	return s.messenger.CanonicalChat(ctx, raw)
+}
+
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	chat := strings.TrimSpace(q.Get("chat"))
@@ -165,7 +173,12 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_query", "chat is required")
 		return
 	}
-	page, err := s.store.Messages(r.Context(), chat, q.Get("before"), queryInt(q, "limit"))
+	canonical, err := s.canonicalChat(r.Context(), chat)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_query", "invalid chat JID")
+		return
+	}
+	page, err := s.store.Messages(r.Context(), canonical, q.Get("before"), queryInt(q, "limit"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_query", err.Error())
 		return
@@ -257,6 +270,12 @@ func (s *Server) handleRead(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "chat is required")
 		return
 	}
+	canonical, err := s.canonicalChat(r.Context(), req.Chat)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid chat JID")
+		return
+	}
+	req.Chat = canonical
 	if err := s.store.MarkRead(r.Context(), req.Chat); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "chat_not_found", "chat not found")

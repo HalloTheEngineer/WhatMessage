@@ -221,8 +221,8 @@ func (a *App) openChat(ctx context.Context, jid string) error {
 	a.selected = jid
 	a.openGeneration++
 	generation := a.openGeneration
-	a.mu.Unlock()
 	a.convState.Open(jid)
+	a.mu.Unlock()
 	mainthread.Start(func() {
 		a.setReply(nil)
 		a.header.SetText("Loading…")
@@ -234,12 +234,18 @@ func (a *App) openChat(ctx context.Context, jid string) error {
 	}
 	a.mu.Lock()
 	stale := generation != a.openGeneration || a.selected != jid
-	a.mu.Unlock()
 	if stale {
+		a.mu.Unlock()
 		return nil
+	}
+	if page.ChatJID != "" && page.ChatJID != jid {
+		jid = page.ChatJID
+		a.selected = jid
+		a.convState.Open(jid)
 	}
 	a.convState.SetPage(page)
 	chat, _ := a.chatState.Get(jid)
+	a.mu.Unlock()
 	name := chat.Name
 	if name == "" {
 		name = jid
@@ -347,13 +353,15 @@ func (a *App) fetchOlder(jid, before string) {
 		return
 	}
 	a.mu.Lock()
-	stale := a.selected != jid
+	stale := a.selected != jid || (page.ChatJID != "" && page.ChatJID != jid)
+	if !stale && len(page.Messages) > 0 {
+		a.convState.PrependOlder(page)
+	}
 	a.mu.Unlock()
 	if stale {
 		return
 	}
 	if len(page.Messages) > 0 {
-		a.convState.PrependOlder(page)
 		mainthread.Start(func() { a.msgModel.Refresh() })
 	}
 }

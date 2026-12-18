@@ -23,6 +23,7 @@ type fakeMessenger struct {
 	historyChat    string
 	historyCount   int
 	cancelled      int
+	canonicalMap   map[string]string
 }
 
 func (f *fakeMessenger) SendText(ctx context.Context, jid, text, replyTo string) (string, error) {
@@ -32,6 +33,12 @@ func (f *fakeMessenger) SendText(ctx context.Context, jid, text, replyTo string)
 	f.sent = append(f.sent, jid+":"+text)
 	f.replies = append(f.replies, replyTo)
 	return "test-message-id", nil
+}
+func (f *fakeMessenger) CanonicalChat(ctx context.Context, raw string) (string, error) {
+	if canonical, ok := f.canonicalMap[raw]; ok {
+		return canonical, nil
+	}
+	return raw, nil
 }
 func (f *fakeMessenger) SyncDirectory(ctx context.Context) (model.SyncState, error) {
 	f.directoryCalls++
