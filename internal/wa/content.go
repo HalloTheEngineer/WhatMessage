@@ -1,11 +1,13 @@
 package wa
 
 import (
+	"fmt"
 	"strings"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/HalloTheEngineer/WhatMessage/internal/model"
 )
@@ -76,7 +78,10 @@ func ExtractContent(message *waE2E.Message) (kind model.Kind, body string) {
 
 // MessageToModel converts a live WhatsApp event into a stored message. The
 // caller resolves display names and mentions before calling this.
-func MessageToModel(evt *events.Message, body string) model.Message {
+func MessageToModel(evt *events.Message, body string) (model.Message, error) {
+	if evt == nil || evt.Message == nil {
+		return model.Message{}, fmt.Errorf("cannot map an empty WhatsApp message")
+	}
 	kind, _ := ExtractContent(evt.Message)
 	info := evt.Info
 	msg := model.Message{
@@ -98,7 +103,31 @@ func MessageToModel(evt *events.Message, body string) model.Message {
 			_, msg.QuoteBody = ExtractContent(quoted)
 		}
 	}
-	return msg
+	payload, err := marshalMessagePayload(evt.Message)
+	if err != nil {
+		return model.Message{}, err
+	}
+	msg.Payload = payload
+	return msg, nil
+}
+
+const maxMessagePayload = 1 << 20
+
+// marshalMessagePayload keeps the original content needed for quoted replies.
+// Oversized payloads are skipped rather than preventing text storage.
+func marshalMessagePayload(message *waE2E.Message) ([]byte, error) {
+	unwrapped := unwrap(message)
+	if unwrapped == nil {
+		return nil, nil
+	}
+	payload, err := proto.Marshal(unwrapped)
+	if err != nil {
+		return nil, fmt.Errorf("marshal message payload: %w", err)
+	}
+	if len(payload) > maxMessagePayload {
+		return nil, nil
+	}
+	return payload, nil
 }
 
 // storable reports whether a message should be persisted for the UI. This is

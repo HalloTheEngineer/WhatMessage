@@ -61,6 +61,18 @@ type ReadRequest struct {
 	Chat string `json:"chat"`
 }
 
+// SyncRecentRequest bounds a recent-conversation bootstrap request.
+type SyncRecentRequest struct {
+	Conversations           uint32 `json:"conversations"`
+	MessagesPerConversation uint32 `json:"messagesPerConversation"`
+}
+
+// SyncHistoryRequest anchors an older-message request to a chat.
+type SyncHistoryRequest struct {
+	Chat  string `json:"chat"`
+	Count int    `json:"count"`
+}
+
 // Client talks to the daemon over its Unix socket.
 type Client struct {
 	socketPath string
@@ -136,6 +148,31 @@ func (c *Client) Send(ctx context.Context, chat, text, replyTo string) (string, 
 // MarkRead marks a chat as read.
 func (c *Client) MarkRead(ctx context.Context, chat string) error {
 	return c.post(ctx, "/v1/read", ReadRequest{Chat: chat}, nil)
+}
+
+// SyncRecent requests a bounded recent-chat bootstrap.
+func (c *Client) SyncRecent(ctx context.Context, conversations, messages uint32) (model.SyncState, error) {
+	var out model.SyncState
+	err := c.post(ctx, "/v1/sync/recent", SyncRecentRequest{
+		Conversations: conversations, MessagesPerConversation: messages,
+	}, &out)
+	return out, err
+}
+
+// SyncHistory requests older messages for one chat.
+func (c *Client) SyncHistory(ctx context.Context, chat string, count int) (model.SyncState, error) {
+	var out model.SyncState
+	err := c.post(ctx, "/v1/sync/history", SyncHistoryRequest{Chat: chat, Count: count}, &out)
+	return out, err
+}
+
+// CancelSync cancels the active history request.
+func (c *Client) CancelSync(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://unix/v1/sync", nil)
+	if err != nil {
+		return err
+	}
+	return c.do(req, nil)
 }
 
 // Events opens the SSE stream. The returned channel closes when the stream

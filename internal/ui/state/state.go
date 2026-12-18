@@ -165,7 +165,9 @@ func (c *Conversation) PrependOlder(page model.Page) {
 		}
 	}
 	c.messages = append(merged, c.messages...)
-	c.before = page.Before
+	if page.Before != "" {
+		c.before = page.Before
+	}
 	c.hasOlder = page.HasOlder
 }
 
@@ -230,7 +232,8 @@ func (c *Conversation) DaySeparators() map[int]time.Time {
 	out := make(map[int]time.Time)
 	var lastDay time.Time
 	for i, m := range c.messages {
-		day := m.Timestamp.Local().Truncate(24 * time.Hour)
+		local := m.Timestamp.Local()
+		day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
 		if i == 0 || !day.Equal(lastDay) {
 			out[i] = day
 			lastDay = day

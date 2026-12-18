@@ -16,12 +16,10 @@ import (
 	"github.com/mdp/qrterminal/v3"
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/HalloTheEngineer/WhatMessage/internal/config"
 	"github.com/HalloTheEngineer/WhatMessage/internal/model"
@@ -69,6 +67,12 @@ type Client struct {
 
 	dedupeMu sync.Mutex
 	dedupe   map[types.MessageID]time.Time
+
+	syncMu         sync.Mutex
+	syncActive     *model.SyncState
+	syncGeneration uint64
+	syncTimeout    *time.Timer
+	syncQuiet      *time.Timer
 }
 
 // New opens the encrypted SQLite store and prepares the WhatsApp client.
@@ -178,8 +182,12 @@ func (c *Client) Run(ctx context.Context) error {
 // Close disconnects and releases the store. It is safe to call more than once.
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
+		c.cancelSync("service stopped")
 		if c.cancel != nil {
 			c.cancel()
+		}
+		if c.persist != nil {
+			c.persist.wg.Wait()
 		}
 		if c.client != nil {
 			c.client.Disconnect()
@@ -240,43 +248,61 @@ func (c *Client) Connection() model.Connection {
 	return model.Connection{
 		Connected: c.IsConnected(),
 		Paired:    c.client != nil && c.client.Store != nil && c.client.Store.ID != nil,
+		Syncing:   c.syncRunning(),
 	}
 }
 
-// SendText sends a text message to a chat and returns the WhatsApp message ID.
-func (c *Client) SendText(ctx context.Context, jidString, text string) (string, error) {
+// SendText sends a text message, optionally quoting replyTo, and returns the
+// WhatsApp message ID.
+func (c *Client) SendText(ctx context.Context, jidString, text, replyTo string) (string, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return "", errors.New("reply is empty")
+		return "", errors.New("message is empty")
 	}
-	if !c.client.IsConnected() {
-		return "", errors.New("WhatsApp is not connected")
+	if c.client == nil || !c.client.IsConnected() {
+		return "", model.ErrNotConnected
 	}
 	jid, err := types.ParseJID(jidString)
 	if err != nil {
 		return "", fmt.Errorf("parse chat JID: %w", err)
 	}
-	resp, err := c.client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(text)})
+	jid = jid.ToNonAD()
+	payload, quoted, err := c.buildTextMessage(ctx, jid, text, replyTo)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.client.SendMessage(ctx, jid, payload)
 	if err != nil {
 		return "", fmt.Errorf("send WhatsApp message: %w", err)
 	}
 	// Persist outgoing messages immediately so the UI shows them without
 	// waiting for a server echo. The event handler will upsert the same ID.
 	if c.persist != nil && resp.ID != "" {
-		now := time.Now().UTC()
+		timestamp := resp.Timestamp
+		if timestamp.IsZero() {
+			timestamp = time.Now().UTC()
+		}
 		msg := model.Message{
-			ChatJID:   jid.ToNonAD().String(),
+			ChatJID:   jid.String(),
 			ID:        resp.ID,
-			Timestamp: now,
+			Timestamp: timestamp,
 			FromMe:    true,
 			Kind:      model.KindText,
 			Body:      text,
 			Status:    model.StatusSent,
 			Read:      true,
 		}
+		if quoted != nil {
+			msg.QuoteID = quoted.ID
+			msg.QuoteBody = quoted.Body
+		}
 		if c.client.Store.ID != nil {
 			msg.SenderJID = c.client.Store.ID.ToNonAD().String()
 			msg.SenderName = c.client.Store.PushName
+		}
+		msg.Payload, err = marshalMessagePayload(payload)
+		if err != nil {
+			c.log.Warn().Err(err).Msg("failed to marshal outgoing message payload")
 		}
 		inserted, err := c.messages.UpsertMessage(ctx, msg)
 		if err != nil {
@@ -426,19 +452,13 @@ func (c *Client) handleEvent(evt any) {
 	switch v := evt.(type) {
 	case *events.Message:
 		if c.persist != nil && storable(v) {
-			c.persist.enqueue(v, false)
+			c.persist.enqueue(c.ctx, v)
 		} else {
 			c.enqueue(v)
 		}
 	case *events.HistorySync:
 		if c.persist != nil {
-			go func() {
-				ctx, cancel := context.WithTimeout(c.ctx, 5*time.Minute)
-				defer cancel()
-				if err := c.persist.importHistory(ctx, v); err != nil {
-					c.log.Warn().Err(err).Msg("history import failed")
-				}
-			}()
+			c.persist.enqueueHistory(c.ctx, v)
 		}
 	case *events.Connected:
 		jid := ""

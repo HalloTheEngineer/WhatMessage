@@ -14,18 +14,37 @@ import (
 )
 
 type fakeMessenger struct {
-	sent      []string
-	sendErr   error
-	connected bool
+	sent                []string
+	replies             []string
+	sendErr             error
+	syncErr             error
+	connected           bool
+	recentConversations uint32
+	recentMessages      uint32
+	historyChat         string
+	historyCount        int
+	cancelled           int
 }
 
-func (f *fakeMessenger) SendText(ctx context.Context, jid, text string) (string, error) {
+func (f *fakeMessenger) SendText(ctx context.Context, jid, text, replyTo string) (string, error) {
 	if f.sendErr != nil {
 		return "", f.sendErr
 	}
 	f.sent = append(f.sent, jid+":"+text)
+	f.replies = append(f.replies, replyTo)
 	return "test-message-id", nil
 }
+func (f *fakeMessenger) SyncRecent(ctx context.Context, conversations, messages uint32) (model.SyncState, error) {
+	f.recentConversations = conversations
+	f.recentMessages = messages
+	return model.SyncState{Kind: model.SyncRecent, Status: model.SyncRunning}, f.syncErr
+}
+func (f *fakeMessenger) SyncHistory(ctx context.Context, chat string, count int) (model.SyncState, error) {
+	f.historyChat = chat
+	f.historyCount = count
+	return model.SyncState{Kind: model.SyncHistory, ChatJID: chat, Status: model.SyncRunning}, f.syncErr
+}
+func (f *fakeMessenger) CancelSync()       { f.cancelled++ }
 func (f *fakeMessenger) IsConnected() bool { return f.connected }
 
 func testServer(t *testing.T) (*Server, *store.Store, *fakeMessenger, string) {

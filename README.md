@@ -134,10 +134,26 @@ whatmessage-ui
 - The UI is launched via `systemd-run --user` so restarting the daemon does
   not kill the window.
 
+### History and quoted replies
+
+- **Sync recent chats** explicitly asks the paired phone for up to 25 recent
+  conversations with one message each. It is not run automatically.
+- **Load older messages** requests up to 50 messages before the oldest local
+  message in the open chat. Repeat the action to page further back. A chat needs
+  at least one local message to anchor the request.
+- While a request is active, the same button becomes **Cancel sync**. Progress,
+  completion, and errors appear below the composer.
+- Imported history is insert-only: it does not overwrite newer local messages,
+  increment unread counts, send read receipts, or create notifications.
+- Right-click a message and choose **Reply** to send a real quoted reply. The
+  original protobuf payload is kept privately for messages stored after this
+  feature was enabled; older rows fall back to their stored text.
+
 ### Privacy
 
-When `ui.enabled` is true, message bodies, sender names, chat metadata and
-timestamps are stored in `messages.db` (mode `0600`). Message bodies are
+When `ui.enabled` is true, message bodies, original message payloads, sender
+names, chat metadata and timestamps are stored in `messages.db` (mode `0600`).
+Message bodies are
 still never written to the system journal. Set `ui.enabled` back to `false`
 to stop new storage; existing data stays until you delete `messages.db`.
 

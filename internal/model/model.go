@@ -4,6 +4,7 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -76,6 +77,10 @@ type Message struct {
 	Read       bool      `json:"read"`
 	EditedAt   time.Time `json:"editedAt,omitempty"`
 	Revoked    bool      `json:"revoked"`
+
+	// Payload is the original protobuf used to construct quoted replies.
+	// It is deliberately excluded from JSON API responses.
+	Payload []byte `json:"-"`
 }
 
 // Cursor identifies a position in a message page. It is opaque to clients.
@@ -97,6 +102,48 @@ type Connection struct {
 	Paired    bool `json:"paired"`
 	Syncing   bool `json:"syncing"`
 }
+
+// SyncKind identifies the kind of history request in flight.
+type SyncKind string
+
+const (
+	SyncRecent  SyncKind = "recent"
+	SyncHistory SyncKind = "history"
+)
+
+// SyncStatus describes the lifecycle of a history request.
+type SyncStatus string
+
+const (
+	SyncRunning   SyncStatus = "running"
+	SyncComplete  SyncStatus = "complete"
+	SyncFailed    SyncStatus = "failed"
+	SyncCancelled SyncStatus = "cancelled"
+)
+
+// SyncState is a snapshot of the single history request allowed at a time.
+type SyncState struct {
+	Kind      SyncKind   `json:"kind"`
+	ChatJID   string     `json:"chatJid,omitempty"`
+	Status    SyncStatus `json:"status"`
+	Progress  uint32     `json:"progress"`
+	Chats     int        `json:"chats"`
+	Messages  int        `json:"messages"`
+	Message   string     `json:"message,omitempty"`
+	StartedAt time.Time  `json:"startedAt"`
+	UpdatedAt time.Time  `json:"updatedAt"`
+}
+
+var (
+	// ErrSyncInProgress reports that another history request is active.
+	ErrSyncInProgress = errors.New("a history sync is already in progress")
+	// ErrNoHistoryAnchor reports that a chat has no local message to anchor a request.
+	ErrNoHistoryAnchor = errors.New("no local message is available to anchor history sync")
+	// ErrNotConnected reports that WhatsApp cannot accept a request right now.
+	ErrNotConnected = errors.New("WhatsApp is not connected")
+	// ErrInvalidSyncRequest reports invalid sync limits or anchors.
+	ErrInvalidSyncRequest = errors.New("invalid sync request")
+)
 
 // EventType identifies a live update sent over the control API.
 type EventType string

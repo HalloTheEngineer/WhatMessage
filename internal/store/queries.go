@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -25,12 +26,22 @@ type ChatFilter struct {
 	Offset   int
 }
 
-// UpsertChat inserts or updates chat metadata without erasing newer values
-// with empty ones.
+// UpsertChat inserts or updates live chat metadata. Unread state and message
+// previews are owned by the message pipeline and are never reset by metadata.
 func (s *Store) UpsertChat(ctx context.Context, chat model.Chat) error {
+	return s.upsertChat(ctx, chat, false)
+}
+
+// ImportChat inserts history metadata without allowing an older sync to
+// overwrite newer local names, flags, unread state, or previews.
+func (s *Store) ImportChat(ctx context.Context, chat model.Chat) error {
+	return s.upsertChat(ctx, chat, true)
+}
+
+func (s *Store) upsertChat(ctx context.Context, chat model.Chat, history bool) error {
 	now := time.Now().UTC().UnixMilli()
-	chatJID := strings.TrimSpace(chat.JID)
-	if chatJID == "" {
+	chat.JID = strings.TrimSpace(chat.JID)
+	if chat.JID == "" {
 		return errors.New("chat JID is empty")
 	}
 	created := chat.CreatedAt
@@ -41,32 +52,41 @@ func (s *Store) UpsertChat(ctx context.Context, chat model.Chat) error {
 	if updated.IsZero() {
 		updated = time.UnixMilli(now)
 	}
+
+	conflict := `
+		name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+		phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE chats.phone END,
+		is_group = excluded.is_group,
+		muted_until = excluded.muted_until,
+		pinned = excluded.pinned,
+		archived = excluded.archived,
+		unread_count = chats.unread_count,
+		last_message_at = MAX(chats.last_message_at, excluded.last_message_at),
+		last_message_id = CASE WHEN excluded.last_message_at >= chats.last_message_at AND excluded.last_message_id != ''
+			THEN excluded.last_message_id ELSE chats.last_message_id END,
+		last_message_preview = CASE WHEN excluded.last_message_at >= chats.last_message_at AND excluded.last_message_preview != ''
+			THEN excluded.last_message_preview ELSE chats.last_message_preview END,
+		last_message_sender = CASE WHEN excluded.last_message_at >= chats.last_message_at AND excluded.last_message_sender != ''
+			THEN excluded.last_message_sender ELSE chats.last_message_sender END,
+		created_at = MIN(chats.created_at, excluded.created_at),
+		updated_at = MAX(chats.updated_at, excluded.updated_at)
+	`
+	if history {
+		conflict = `
+			name = CASE WHEN chats.name = '' AND excluded.name != '' THEN excluded.name ELSE chats.name END,
+			phone = CASE WHEN chats.phone = '' AND excluded.phone != '' THEN excluded.phone ELSE chats.phone END
+		`
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO chats (jid, name, phone, is_group, muted_until, pinned, archived,
 			unread_count, last_message_at, last_message_id, last_message_preview,
 			last_message_sender, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(jid) DO UPDATE SET
-			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
-			phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE chats.phone END,
-			is_group = excluded.is_group,
-			muted_until = excluded.muted_until,
-			pinned = excluded.pinned,
-			archived = excluded.archived,
-			unread_count = MAX(chats.unread_count, excluded.unread_count),
-			last_message_at = MAX(chats.last_message_at, excluded.last_message_at),
-			last_message_id = CASE WHEN excluded.last_message_at >= chats.last_message_at AND excluded.last_message_id != ''
-				THEN excluded.last_message_id ELSE chats.last_message_id END,
-			last_message_preview = CASE WHEN excluded.last_message_at >= chats.last_message_at AND excluded.last_message_preview != ''
-				THEN excluded.last_message_preview ELSE chats.last_message_preview END,
-			last_message_sender = CASE WHEN excluded.last_message_at >= chats.last_message_at AND excluded.last_message_sender != ''
-				THEN excluded.last_message_sender ELSE chats.last_message_sender END,
-			created_at = MIN(chats.created_at, excluded.created_at),
-			updated_at = MAX(chats.updated_at, excluded.updated_at)
-	`,
-		chatJID, chat.Name, chat.Phone, boolInt(chat.IsGroup), chat.MutedUntil.UnixMilli(),
+	`+conflict,
+		chat.JID, chat.Name, chat.Phone, boolInt(chat.IsGroup), timeToMilli(chat.MutedUntil),
 		boolInt(chat.Pinned), boolInt(chat.Archived), chat.UnreadCount,
-		chat.LastMessageAt.UnixMilli(), chat.LastMessageID, chat.LastMessagePreview,
+		timeToMilli(chat.LastMessageAt), chat.LastMessageID, chat.LastMessagePreview,
 		chat.LastMessageSender, created.UnixMilli(), updated.UnixMilli(),
 	)
 	if err != nil {
@@ -141,23 +161,31 @@ func (s *Store) Chat(ctx context.Context, jid string) (model.Chat, bool, error) 
 	return chat, true, nil
 }
 
-// MarkRead clears the unread count for a chat.
+// MarkRead clears local unread state atomically. It does not send a WhatsApp
+// read receipt; that is a separate, explicit operation.
 func (s *Store) MarkRead(ctx context.Context, jid string) error {
-	res, err := s.db.ExecContext(ctx, "UPDATE chats SET unread_count = 0, updated_at = ? WHERE jid = ?", time.Now().UTC().UnixMilli(), jid)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin mark read: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, "UPDATE chats SET unread_count = 0, updated_at = ? WHERE jid = ?", time.Now().UTC().UnixMilli(), jid)
 	if err != nil {
 		return fmt.Errorf("mark chat read: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	_, err = s.db.ExecContext(ctx, "UPDATE messages SET read = 1 WHERE chat_jid = ? AND from_me = 0", jid)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE messages SET read = 1 WHERE chat_jid = ? AND from_me = 0", jid); err != nil {
 		return fmt.Errorf("mark messages read: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit mark read: %w", err)
 	}
 	return nil
 }
 
-// SetUnread sets the unread count, used when importing history.
+// SetUnread sets the unread count explicitly.
 func (s *Store) SetUnread(ctx context.Context, jid string, count int) error {
 	if count < 0 {
 		count = 0
@@ -169,18 +197,11 @@ func (s *Store) SetUnread(ctx context.Context, jid string, count int) error {
 	return nil
 }
 
-// UpsertMessage stores a message and updates the chat preview. It returns true
-// when the message was newly inserted. Incoming messages increment unread only
-// on first insert. The operation is transactional and idempotent.
+// UpsertMessage stores a live message and updates the chat preview. It returns
+// true only for a newly inserted message. Replays never increment unread twice.
 func (s *Store) UpsertMessage(ctx context.Context, msg model.Message) (bool, error) {
-	if msg.ChatJID == "" || msg.ID == "" {
-		return false, errors.New("message chat JID and ID are required")
-	}
-	if msg.Kind == "" {
-		msg.Kind = model.KindText
-	}
-	if msg.Timestamp.IsZero() {
-		msg.Timestamp = time.Now().UTC()
+	if err := normalizeMessage(&msg); err != nil {
+		return false, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -194,17 +215,13 @@ func (s *Store) UpsertMessage(ctx context.Context, msg model.Message) (bool, err
 	if err != nil && !inserted {
 		return false, fmt.Errorf("check message: %w", err)
 	}
-
-	now := time.Now().UTC().UnixMilli()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO chats (jid, name, created_at, updated_at, last_message_at)
-		VALUES (?, '', ?, ?, ?) ON CONFLICT(jid) DO NOTHING`, msg.ChatJID, now, now, msg.Timestamp.UnixMilli()); err != nil {
-		return false, fmt.Errorf("ensure chat: %w", err)
+	if err := ensureChatTx(ctx, tx, msg.ChatJID); err != nil {
+		return false, err
 	}
-
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO messages (chat_jid, id, sender_jid, sender_name, timestamp, from_me,
-			kind, body, quote_id, quote_body, status, read, edited_at, revoked)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			kind, body, quote_id, quote_body, status, read, edited_at, revoked, payload)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(chat_jid, id) DO UPDATE SET
 			sender_jid = excluded.sender_jid,
 			sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
@@ -217,35 +234,18 @@ func (s *Store) UpsertMessage(ctx context.Context, msg model.Message) (bool, err
 			status = CASE WHEN excluded.status != '' THEN excluded.status ELSE messages.status END,
 			read = messages.read OR excluded.read,
 			edited_at = excluded.edited_at,
-			revoked = messages.revoked OR excluded.revoked
+			revoked = messages.revoked OR excluded.revoked,
+			payload = COALESCE(messages.payload, excluded.payload)
 	`,
 		msg.ChatJID, msg.ID, msg.SenderJID, msg.SenderName, msg.Timestamp.UnixMilli(),
 		boolInt(msg.FromMe), string(msg.Kind), msg.Body, msg.QuoteID, msg.QuoteBody,
-		string(msg.Status), boolInt(msg.Read), msg.EditedAt.UnixMilli(), boolInt(msg.Revoked),
+		string(msg.Status), boolInt(msg.Read), timeToMilli(msg.EditedAt), boolInt(msg.Revoked), msg.Payload,
 	)
 	if err != nil {
 		return false, fmt.Errorf("upsert message: %w", err)
 	}
-
-	// Update chat preview if this message is at least as new as the current one.
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE chats SET
-			last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
-			last_message_id = CASE WHEN ? > last_message_at THEN ? ELSE last_message_id END,
-			last_message_preview = CASE WHEN ? > last_message_at THEN ? ELSE last_message_preview END,
-			last_message_sender = CASE WHEN ? > last_message_at THEN ? ELSE last_message_sender END,
-			unread_count = CASE WHEN ? AND NOT ? THEN unread_count + 1 ELSE unread_count END,
-			updated_at = ?
-		WHERE jid = ?
-	`,
-		msg.Timestamp.UnixMilli(), msg.Timestamp.UnixMilli(),
-		msg.Timestamp.UnixMilli(), msg.ID,
-		msg.Timestamp.UnixMilli(), preview(msg),
-		msg.Timestamp.UnixMilli(), msg.SenderName,
-		inserted && !msg.FromMe, msg.Read,
-		now, msg.ChatJID,
-	); err != nil {
-		return false, fmt.Errorf("update chat preview: %w", err)
+	if _, err := updatePreviewTx(ctx, tx, msg, inserted && !msg.FromMe && !msg.Read); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit message upsert: %w", err)
@@ -253,9 +253,9 @@ func (s *Store) UpsertMessage(ctx context.Context, msg model.Message) (bool, err
 	return inserted, nil
 }
 
-// UpsertMessages stores a batch of messages in one transaction. It is used
-// for history import where per-message transactions would be too slow.
-// Returns the number of newly inserted messages.
+// UpsertMessages imports a history batch in one transaction. Existing messages
+// are never overwritten: only a missing payload or sender name may be filled.
+// History imports never increment unread and never emit notifications.
 func (s *Store) UpsertMessages(ctx context.Context, messages []model.Message) (int, error) {
 	if len(messages) == 0 {
 		return 0, nil
@@ -268,65 +268,40 @@ func (s *Store) UpsertMessages(ctx context.Context, messages []model.Message) (i
 
 	inserted := 0
 	for _, msg := range messages {
-		if msg.ChatJID == "" || msg.ID == "" {
-			continue
+		if err := normalizeMessage(&msg); err != nil {
+			return inserted, err
 		}
-		if msg.Kind == "" {
-			msg.Kind = model.KindText
+		if err := ensureChatTx(ctx, tx, msg.ChatJID); err != nil {
+			return inserted, err
 		}
-		if msg.Timestamp.IsZero() {
-			msg.Timestamp = time.Now().UTC()
-		}
-		now := time.Now().UTC().UnixMilli()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO chats (jid, name, created_at, updated_at, last_message_at) VALUES (?, '', ?, ?, ?) ON CONFLICT(jid) DO NOTHING`,
-			msg.ChatJID, now, now, msg.Timestamp.UnixMilli()); err != nil {
-			return inserted, fmt.Errorf("ensure chat: %w", err)
-		}
-		var exists int
-		err := tx.QueryRowContext(ctx, "SELECT 1 FROM messages WHERE chat_jid = ? AND id = ?", msg.ChatJID, msg.ID).Scan(&exists)
-		isNew := errors.Is(err, sql.ErrNoRows)
-		if err != nil && !isNew {
-			return inserted, fmt.Errorf("check message: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO messages (chat_jid, id, sender_jid, sender_name, timestamp, from_me,
-				kind, body, quote_id, quote_body, status, read, edited_at, revoked)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(chat_jid, id) DO UPDATE SET
-				sender_jid = excluded.sender_jid,
-				sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
-				timestamp = excluded.timestamp, from_me = excluded.from_me, kind = excluded.kind,
-				body = excluded.body, quote_id = excluded.quote_id, quote_body = excluded.quote_body,
-				status = CASE WHEN excluded.status != '' THEN excluded.status ELSE messages.status END,
-				read = messages.read OR excluded.read, edited_at = excluded.edited_at,
-				revoked = messages.revoked OR excluded.revoked
+				kind, body, quote_id, quote_body, status, read, edited_at, revoked, payload)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(chat_jid, id) DO NOTHING
 		`,
 			msg.ChatJID, msg.ID, msg.SenderJID, msg.SenderName, msg.Timestamp.UnixMilli(),
 			boolInt(msg.FromMe), string(msg.Kind), msg.Body, msg.QuoteID, msg.QuoteBody,
-			string(msg.Status), boolInt(msg.Read), msg.EditedAt.UnixMilli(), boolInt(msg.Revoked),
-		); err != nil {
-			return inserted, fmt.Errorf("upsert message: %w", err)
+			string(msg.Status), boolInt(msg.Read), timeToMilli(msg.EditedAt), boolInt(msg.Revoked), msg.Payload,
+		)
+		if err != nil {
+			return inserted, fmt.Errorf("import message: %w", err)
 		}
-		if isNew {
-			inserted++
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE messages SET
+					payload = COALESCE(payload, ?),
+					sender_name = CASE WHEN sender_name = '' THEN ? ELSE sender_name END
+				WHERE chat_jid = ? AND id = ?
+			`, msg.Payload, msg.SenderName, msg.ChatJID, msg.ID); err != nil {
+				return inserted, fmt.Errorf("complete imported message: %w", err)
+			}
+			continue
 		}
-		// Update chat preview for the newest message in the batch.
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE chats SET
-				last_message_at = CASE WHEN ? > last_message_at THEN ? ELSE last_message_at END,
-				last_message_id = CASE WHEN ? > last_message_at THEN ? ELSE last_message_id END,
-				last_message_preview = CASE WHEN ? > last_message_at THEN ? ELSE last_message_preview END,
-				last_message_sender = CASE WHEN ? > last_message_at THEN ? ELSE last_message_sender END,
-				updated_at = ?
-			WHERE jid = ?
-		`,
-			msg.Timestamp.UnixMilli(), msg.Timestamp.UnixMilli(),
-			msg.Timestamp.UnixMilli(), msg.ID,
-			msg.Timestamp.UnixMilli(), preview(msg),
-			msg.Timestamp.UnixMilli(), msg.SenderName,
-			now, msg.ChatJID,
-		); err != nil {
-			return inserted, fmt.Errorf("update chat preview: %w", err)
+		inserted++
+		if _, err := updatePreviewTx(ctx, tx, msg, false); err != nil {
+			return inserted, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -385,6 +360,30 @@ func (s *Store) Messages(ctx context.Context, chatJID, before string, limit int)
 	return page, nil
 }
 
+// OldestMessage returns the local anchor for an on-demand history request.
+func (s *Store) OldestMessage(ctx context.Context, chatJID string) (model.Message, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT chat_jid, id, sender_jid, sender_name, timestamp, from_me, kind, body,
+		quote_id, quote_body, status, read, edited_at, revoked FROM messages
+		WHERE chat_jid = ? ORDER BY timestamp ASC, id ASC LIMIT 1`, chatJID)
+	msg, err := scanMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Message{}, ErrNotFound
+	}
+	return msg, err
+}
+
+// GetMessage returns one message including its private original payload.
+func (s *Store) GetMessage(ctx context.Context, chatJID, id string) (model.Message, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT chat_jid, id, sender_jid, sender_name, timestamp, from_me, kind, body,
+		quote_id, quote_body, status, read, edited_at, revoked, payload
+		FROM messages WHERE chat_jid = ? AND id = ?`, chatJID, id)
+	msg, err := scanMessageRow(row, true)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Message{}, ErrNotFound
+	}
+	return msg, err
+}
+
 // SetStatus updates the delivery status of a message.
 func (s *Store) SetStatus(ctx context.Context, chatJID, id string, status model.Status) error {
 	res, err := s.db.ExecContext(ctx, "UPDATE messages SET status = ? WHERE chat_jid = ? AND id = ?", string(status), chatJID, id)
@@ -397,9 +396,10 @@ func (s *Store) SetStatus(ctx context.Context, chatJID, id string, status model.
 	return nil
 }
 
-// SetRevoked marks a message as revoked.
+// SetRevoked marks a message as revoked and removes its content and payload.
 func (s *Store) SetRevoked(ctx context.Context, chatJID, id string) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE messages SET revoked = 1, body = '' WHERE chat_jid = ? AND id = ?", chatJID, id)
+	_, err := s.db.ExecContext(ctx, `UPDATE messages SET revoked = 1, body = '', quote_body = '', payload = NULL
+		WHERE chat_jid = ? AND id = ?`, chatJID, id)
 	if err != nil {
 		return fmt.Errorf("revoke message: %w", err)
 	}
@@ -413,27 +413,83 @@ var ErrNotFound = errors.New("not found")
 func EncodeCursor(cursor model.Cursor) string {
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], uint64(cursor.Timestamp.UnixMilli()))
-	return fmt.Sprintf("%x.%s", buf, cursor.ID)
+	return hex.EncodeToString(buf[:]) + "." + cursor.ID
 }
 
 // DecodeCursor decodes a pagination cursor.
 func DecodeCursor(raw string) (model.Cursor, error) {
+	if len(raw) > 512 {
+		return model.Cursor{}, errors.New("cursor is too long")
+	}
 	parts := strings.SplitN(raw, ".", 2)
-	if len(parts) != 2 || len(parts[0]) != 16 {
+	if len(parts) != 2 || len(parts[0]) != 16 || parts[1] == "" {
 		return model.Cursor{}, errors.New("malformed cursor")
 	}
-	var ms int64
-	if _, err := fmt.Sscanf(parts[0], "%016x", &ms); err != nil {
+	decoded, err := hex.DecodeString(parts[0])
+	if err != nil || len(decoded) != 8 {
 		return model.Cursor{}, errors.New("malformed cursor timestamp")
 	}
-	if parts[1] == "" {
-		return model.Cursor{}, errors.New("empty cursor id")
-	}
+	ms := int64(binary.BigEndian.Uint64(decoded))
 	return model.Cursor{Timestamp: time.UnixMilli(ms).UTC(), ID: parts[1]}, nil
 }
 
+func normalizeMessage(msg *model.Message) error {
+	msg.ChatJID = strings.TrimSpace(msg.ChatJID)
+	if msg.ChatJID == "" || msg.ID == "" {
+		return errors.New("message chat JID and ID are required")
+	}
+	if msg.Kind == "" {
+		msg.Kind = model.KindText
+	}
+	if msg.Timestamp.IsZero() {
+		msg.Timestamp = time.Now().UTC()
+	}
+	return nil
+}
+
+func ensureChatTx(ctx context.Context, tx *sql.Tx, chatJID string) error {
+	now := time.Now().UTC().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO chats (jid, name, created_at, updated_at, last_message_at)
+		VALUES (?, '', ?, ?, 0) ON CONFLICT(jid) DO NOTHING`, chatJID, now, now); err != nil {
+		return fmt.Errorf("ensure chat: %w", err)
+	}
+	return nil
+}
+
+// updatePreviewTx advances the preview using the same (timestamp, id) ordering
+// as pagination. When incrementUnread is true, it also increments unread once.
+func updatePreviewTx(ctx context.Context, tx *sql.Tx, msg model.Message, incrementUnread bool) (bool, error) {
+	var lastAt int64
+	var lastID string
+	if err := tx.QueryRowContext(ctx, "SELECT last_message_at, last_message_id FROM chats WHERE jid = ?", msg.ChatJID).Scan(&lastAt, &lastID); err != nil {
+		return false, fmt.Errorf("read chat preview: %w", err)
+	}
+	ts := msg.Timestamp.UnixMilli()
+	newer := ts > lastAt || (ts == lastAt && msg.ID > lastID)
+	_, err := tx.ExecContext(ctx, `
+		UPDATE chats SET
+			last_message_at = CASE WHEN ? THEN ? ELSE last_message_at END,
+			last_message_id = CASE WHEN ? THEN ? ELSE last_message_id END,
+			last_message_preview = CASE WHEN ? THEN ? ELSE last_message_preview END,
+			last_message_sender = CASE WHEN ? THEN ? ELSE last_message_sender END,
+			unread_count = CASE WHEN ? THEN unread_count + 1 ELSE unread_count END,
+			updated_at = ?
+		WHERE jid = ?
+	`,
+		boolInt(newer), ts,
+		boolInt(newer), msg.ID,
+		boolInt(newer), preview(msg),
+		boolInt(newer), msg.SenderName,
+		boolInt(incrementUnread), time.Now().UTC().UnixMilli(), msg.ChatJID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("update chat preview: %w", err)
+	}
+	return newer, nil
+}
+
 func preview(msg model.Message) string {
-	body := strings.TrimSpace(msg.Body)
+	body := strings.Join(strings.Fields(msg.Body), " ")
 	if body == "" {
 		body = string(msg.Kind)
 	}
@@ -453,6 +509,13 @@ func boolInt(v bool) int {
 }
 
 func intBool(v int) bool { return v != 0 }
+
+func timeToMilli(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixMilli()
+}
 
 func timeFromMilli(ms int64) time.Time {
 	if ms == 0 {
@@ -486,13 +549,20 @@ func scanChat(row scanner) (model.Chat, error) {
 }
 
 func scanMessage(row scanner) (model.Message, error) {
+	return scanMessageRow(row, false)
+}
+
+func scanMessageRow(row scanner, withPayload bool) (model.Message, error) {
 	var m model.Message
 	var ts, edited int64
 	var fromMe, read, revoked int
 	var kind, status string
-	err := row.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &ts, &fromMe,
-		&kind, &m.Body, &m.QuoteID, &m.QuoteBody, &status, &read, &edited, &revoked)
-	if err != nil {
+	dest := []any{&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &ts, &fromMe,
+		&kind, &m.Body, &m.QuoteID, &m.QuoteBody, &status, &read, &edited, &revoked}
+	if withPayload {
+		dest = append(dest, &m.Payload)
+	}
+	if err := row.Scan(dest...); err != nil {
 		return model.Message{}, fmt.Errorf("scan message: %w", err)
 	}
 	m.Timestamp = timeFromMilli(ts)

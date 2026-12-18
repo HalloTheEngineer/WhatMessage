@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,20 +27,25 @@ type App struct {
 	chatModel *ChatModel
 	msgModel  *MessageModel
 
-	window     *qt.QMainWindow
-	chatView   *qt.QListView
-	msgView    *qt.QListView
-	search     *qt.QLineEdit
-	composer   *qt.QPlainTextEdit
-	sendButton *qt.QPushButton
-	header     *qt.QLabel
-	status     *qt.QLabel
-	replyBar   *qt.QLabel
+	window            *qt.QMainWindow
+	chatView          *qt.QListView
+	msgView           *qt.QListView
+	search            *qt.QLineEdit
+	composer          *qt.QPlainTextEdit
+	sendButton        *qt.QPushButton
+	cancelReplyButton *qt.QPushButton
+	syncButton        *qt.QPushButton
+	olderButton       *qt.QPushButton
+	header            *qt.QLabel
+	status            *qt.QLabel
+	replyBar          *qt.QLabel
 
-	mu       sync.Mutex
-	selected string
-	cancel   context.CancelFunc
-	ready    bool
+	mu             sync.Mutex
+	selected       string
+	openGeneration uint64
+	syncActive     bool
+	cancel         context.CancelFunc
+	ready          bool
 }
 
 // NewApp creates the UI application. Run must be called on the Qt main thread.
@@ -95,6 +101,10 @@ func (a *App) buildWindow() {
 	a.chatView.SetEditTriggers(qt.QAbstractItemView__NoEditTriggers)
 	a.chatView.SetSelectionMode(qt.QAbstractItemView__SingleSelection)
 	sidebarLayout.AddWidget2(a.chatView.QWidget, 1)
+	a.syncButton = qt.NewQPushButton2()
+	a.syncButton.SetText("Sync recent chats")
+	a.syncButton.SetAccessibleName("Sync recent chats from WhatsApp")
+	sidebarLayout.AddWidget(a.syncButton.QWidget)
 	splitter.AddWidget(sidebar)
 
 	// Conversation pane
@@ -109,7 +119,13 @@ func (a *App) buildWindow() {
 	a.msgView.SetAccessibleName("Messages")
 	a.msgView.SetEditTriggers(qt.QAbstractItemView__NoEditTriggers)
 	a.msgView.SetSelectionMode(qt.QAbstractItemView__SingleSelection)
+	a.msgView.SetContextMenuPolicy(qt.CustomContextMenu)
 	paneLayout.AddWidget2(a.msgView.QWidget, 1)
+	a.olderButton = qt.NewQPushButton2()
+	a.olderButton.SetText("Load older messages")
+	a.olderButton.SetAccessibleName("Load older messages from WhatsApp")
+	a.olderButton.SetVisible(false)
+	paneLayout.AddWidget(a.olderButton.QWidget)
 	a.replyBar = qt.NewQLabel2()
 	a.replyBar.SetVisible(false)
 	paneLayout.AddWidget(a.replyBar.QWidget)
@@ -122,6 +138,11 @@ func (a *App) buildWindow() {
 	a.composer.SetAccessibleName("Message composer")
 	a.composer.SetMaximumHeight(90)
 	composerLayout.AddWidget2(a.composer.QWidget, 1)
+	a.cancelReplyButton = qt.NewQPushButton2()
+	a.cancelReplyButton.SetText("Cancel reply")
+	a.cancelReplyButton.SetAccessibleName("Cancel quoted reply")
+	a.cancelReplyButton.SetVisible(false)
+	composerLayout.AddWidget(a.cancelReplyButton.QWidget)
 	a.sendButton = qt.NewQPushButton2()
 	a.sendButton.SetText("Send")
 	a.sendButton.SetAccessibleName("Send message")
@@ -147,6 +168,22 @@ func (a *App) wireSignals() {
 		}
 	})
 	a.sendButton.OnClicked(func() { a.sendCurrent() })
+	a.syncButton.OnClicked(func() { a.syncRecent() })
+	a.olderButton.OnClicked(func() { a.loadOlder() })
+	a.cancelReplyButton.OnClicked(func() { a.setReply(nil) })
+	a.msgView.OnCustomContextMenuRequested(func(pos *qt.QPoint) {
+		index := a.msgView.IndexAt(pos)
+		if !index.IsValid() {
+			return
+		}
+		msg, ok := a.msgModel.MessageAt(index.Row())
+		if !ok || msg.Revoked {
+			return
+		}
+		menu := qt.NewQMenu2()
+		menu.AddActionWithText("Reply").OnTriggered(func() { a.setReply(&msg) })
+		menu.ExecWithPos(a.msgView.MapToGlobalWithQPoint(pos))
+	})
 }
 
 func (a *App) loadInitial(ctx context.Context, initialChat string) {
@@ -173,21 +210,196 @@ func (a *App) refreshChats(ctx context.Context) error {
 func (a *App) openChat(ctx context.Context, jid string) error {
 	a.mu.Lock()
 	a.selected = jid
+	a.openGeneration++
+	generation := a.openGeneration
 	a.mu.Unlock()
 	a.convState.Open(jid)
+	mainthread.Start(func() {
+		a.setReply(nil)
+		a.header.SetText("Loading…")
+		a.olderButton.SetVisible(true)
+	})
 	page, err := a.client.Messages(ctx, jid, "", 50)
 	if err != nil {
 		return err
 	}
+	a.mu.Lock()
+	stale := generation != a.openGeneration || a.selected != jid
+	a.mu.Unlock()
+	if stale {
+		return nil
+	}
 	a.convState.SetPage(page)
 	chat, _ := a.chatState.Get(jid)
+	name := chat.Name
+	if name == "" {
+		name = jid
+	}
 	mainthread.Start(func() {
 		a.msgModel.Refresh()
-		a.header.SetText(chat.Name)
+		a.header.SetText(name)
 		a.msgView.ScrollToBottom()
 	})
-	// Marking read is explicit; the daemon config controls automatic behavior.
 	return nil
+}
+
+func (a *App) beginSyncUI() bool {
+	a.mu.Lock()
+	if a.syncActive {
+		a.mu.Unlock()
+		return false
+	}
+	a.syncActive = true
+	a.mu.Unlock()
+	a.setSyncButtons(false)
+	return true
+}
+
+func (a *App) endSyncUI() {
+	a.mu.Lock()
+	a.syncActive = false
+	a.mu.Unlock()
+	a.setSyncButtons(true)
+}
+
+func (a *App) setSyncButtons(enabled bool) {
+	mainthread.Start(func() {
+		a.syncButton.SetEnabled(true)
+		a.olderButton.SetEnabled(enabled)
+		if enabled {
+			a.syncButton.SetText("Sync recent chats")
+		} else {
+			a.syncButton.SetText("Cancel sync")
+		}
+	})
+}
+
+func (a *App) syncRecent() {
+	a.mu.Lock()
+	active := a.syncActive
+	a.mu.Unlock()
+	if active {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := a.client.CancelSync(ctx); err != nil {
+				a.setStatus(fmt.Sprintf("Cancel failed: %v", err))
+				return
+			}
+			a.endSyncUI()
+			a.setStatus("Sync cancelled")
+		}()
+		return
+	}
+	if !a.beginSyncUI() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := a.client.SyncRecent(ctx, 25, 1); err != nil {
+			a.endSyncUI()
+			a.setStatus(fmt.Sprintf("Sync failed: %v", err))
+		}
+	}()
+}
+
+func (a *App) loadOlder() {
+	a.mu.Lock()
+	jid := a.selected
+	a.mu.Unlock()
+	if jid == "" {
+		return
+	}
+	before, hasLocalPage := a.convState.Before()
+	if hasLocalPage && before != "" {
+		go a.fetchOlder(jid, before)
+		return
+	}
+	if !a.beginSyncUI() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := a.client.SyncHistory(ctx, jid, 50); err != nil {
+			a.endSyncUI()
+			a.setStatus(fmt.Sprintf("History request failed: %v", err))
+		}
+	}()
+}
+
+func (a *App) fetchOlder(jid, before string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	page, err := a.client.Messages(ctx, jid, before, 50)
+	if err != nil {
+		a.setStatus(fmt.Sprintf("Cannot load older messages: %v", err))
+		return
+	}
+	a.mu.Lock()
+	stale := a.selected != jid
+	a.mu.Unlock()
+	if stale {
+		return
+	}
+	if len(page.Messages) > 0 {
+		a.convState.PrependOlder(page)
+		mainthread.Start(func() { a.msgModel.Refresh() })
+	}
+}
+
+func (a *App) syncFinished(state model.SyncState) {
+	if state.Status != model.SyncComplete {
+		return
+	}
+	go func() {
+		if err := a.refreshChats(context.Background()); err != nil {
+			a.setStatus(fmt.Sprintf("Sync completed, but refresh failed: %v", err))
+			return
+		}
+		if state.Kind == model.SyncHistory && state.ChatJID != "" {
+			a.mu.Lock()
+			selected := a.selected
+			a.mu.Unlock()
+			if selected == state.ChatJID {
+				before, _ := a.convState.Before()
+				if before != "" {
+					a.fetchOlder(state.ChatJID, before)
+				} else if err := a.openChat(context.Background(), state.ChatJID); err != nil {
+					a.setStatus(fmt.Sprintf("Cannot refresh chat: %v", err))
+					return
+				}
+			}
+		}
+		a.setStatus(fmt.Sprintf("Sync complete: %d chats, %d new messages", state.Chats, state.Messages))
+	}()
+}
+
+// setReply updates the quoted-reply bar. It must be called on the Qt thread.
+func (a *App) setReply(msg *model.Message) {
+	a.convState.SetReply(msg)
+	if msg == nil {
+		a.replyBar.SetText("")
+		a.replyBar.SetVisible(false)
+		a.cancelReplyButton.SetVisible(false)
+		return
+	}
+	name := msg.SenderName
+	if name == "" {
+		name = "message"
+	}
+	body := strings.Join(strings.Fields(msg.Body), " ")
+	if body == "" {
+		body = string(msg.Kind)
+	}
+	runes := []rune(body)
+	if len(runes) > 80 {
+		body = string(runes[:79]) + "…"
+	}
+	a.replyBar.SetText(fmt.Sprintf("Reply to %s: %s", name, body))
+	a.replyBar.SetVisible(true)
+	a.cancelReplyButton.SetVisible(true)
 }
 
 func (a *App) sendCurrent() {
@@ -215,8 +427,7 @@ func (a *App) sendCurrent() {
 		}
 		mainthread.Start(func() {
 			a.composer.Clear()
-			a.convState.SetReply(nil)
-			a.replyBar.SetVisible(false)
+			a.setReply(nil)
 			a.setStatus("")
 		})
 	}()
@@ -277,6 +488,36 @@ func (a *App) handleEvent(evt model.Event) {
 			mainthread.Start(func() { a.msgModel.Refresh() })
 		}
 		_ = a.refreshChats(context.Background())
+	case model.EventSync:
+		var syncState model.SyncState
+		if err := evt.DecodeData(&syncState); err != nil {
+			return
+		}
+		switch syncState.Status {
+		case model.SyncRunning:
+			a.mu.Lock()
+			a.syncActive = true
+			a.mu.Unlock()
+			a.setSyncButtons(false)
+			label := "Syncing recent chats…"
+			if syncState.Kind == model.SyncHistory {
+				label = "Loading older messages…"
+			}
+			if syncState.Progress > 0 && syncState.Progress < 100 {
+				label = fmt.Sprintf("%s %d%%", label, syncState.Progress)
+			}
+			a.setStatus(label)
+		case model.SyncComplete:
+			a.endSyncUI()
+			a.setStatus("Finalizing sync…")
+			a.syncFinished(syncState)
+		case model.SyncFailed:
+			a.endSyncUI()
+			a.setStatus("Sync failed: " + syncState.Message)
+		case model.SyncCancelled:
+			a.endSyncUI()
+			a.setStatus("Sync cancelled")
+		}
 	case model.EventConnection:
 		var conn model.Connection
 		if err := evt.DecodeData(&conn); err == nil && !conn.Connected {

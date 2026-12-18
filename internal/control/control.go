@@ -21,9 +21,12 @@ import (
 	"github.com/HalloTheEngineer/WhatMessage/internal/store"
 )
 
-// Messenger sends messages through WhatsApp.
+// Messenger exposes the WhatsApp operations used by the control API.
 type Messenger interface {
-	SendText(ctx context.Context, jid, text string) (string, error)
+	SendText(ctx context.Context, jid, text, replyTo string) (string, error)
+	SyncRecent(ctx context.Context, conversations, messages uint32) (model.SyncState, error)
+	SyncHistory(ctx context.Context, chat string, count int) (model.SyncState, error)
+	CancelSync()
 	IsConnected() bool
 }
 
@@ -91,13 +94,17 @@ func (s *Server) Serve(ctx context.Context, socketPath string) error {
 	mux.HandleFunc("GET /v1/messages", s.handleMessages)
 	mux.HandleFunc("POST /v1/messages", s.handleSend)
 	mux.HandleFunc("POST /v1/read", s.handleRead)
+	mux.HandleFunc("POST /v1/sync/recent", s.handleSyncRecent)
+	mux.HandleFunc("POST /v1/sync/history", s.handleSyncHistory)
+	mux.HandleFunc("DELETE /v1/sync", s.handleSyncCancel)
 	mux.HandleFunc("GET /v1/events", s.handleEvents)
 
 	s.httpServer = &http.Server{
-		Handler:      mux,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Handler:     mux,
+		ReadTimeout: 15 * time.Second,
+		// No server-wide WriteTimeout: /v1/events is intentionally long-lived.
+		// Non-streaming clients apply their own request timeouts.
+		IdleTimeout: 60 * time.Second,
 	}
 	go func() {
 		<-ctx.Done()
@@ -188,12 +195,60 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "WhatsApp is not available")
 		return
 	}
-	id, err := s.messenger.SendText(r.Context(), req.Chat, req.Text)
+	id, err := s.messenger.SendText(r.Context(), req.Chat, req.Text, req.ReplyTo)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "send_failed", "message could not be sent")
 		return
 	}
 	writeJSON(w, http.StatusAccepted, ipc.SendResponse{ID: id})
+}
+
+func (s *Server) handleSyncRecent(w http.ResponseWriter, r *http.Request) {
+	var req ipc.SyncRecentRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		return
+	}
+	if s.messenger == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "WhatsApp is not available")
+		return
+	}
+	state, err := s.messenger.SyncRecent(r.Context(), req.Conversations, req.MessagesPerConversation)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, state)
+}
+
+func (s *Server) handleSyncHistory(w http.ResponseWriter, r *http.Request) {
+	var req ipc.SyncHistoryRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		return
+	}
+	req.Chat = strings.TrimSpace(req.Chat)
+	if req.Chat == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "chat is required")
+		return
+	}
+	if s.messenger == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "WhatsApp is not available")
+		return
+	}
+	state, err := s.messenger.SyncHistory(r.Context(), req.Chat, req.Count)
+	if err != nil {
+		writeSyncError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, state)
+}
+
+func (s *Server) handleSyncCancel(w http.ResponseWriter, r *http.Request) {
+	if s.messenger == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "WhatsApp is not available")
+		return
+	}
+	s.messenger.CancelSync()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleRead(w http.ResponseWriter, r *http.Request) {
@@ -306,6 +361,21 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeSyncError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, model.ErrSyncInProgress):
+		writeError(w, http.StatusConflict, "sync_in_progress", "another history sync is already running")
+	case errors.Is(err, model.ErrNoHistoryAnchor):
+		writeError(w, http.StatusConflict, "no_history_anchor", "receive or send a message in this chat first")
+	case errors.Is(err, model.ErrNotConnected):
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "WhatsApp is not connected")
+	case errors.Is(err, model.ErrInvalidSyncRequest):
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	default:
+		writeError(w, http.StatusBadGateway, "sync_failed", "history request could not be sent")
+	}
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
