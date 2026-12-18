@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +100,28 @@ func TestMessageLayoutStaysWithinNarrowRows(t *testing.T) {
 			t.Errorf("width %d: invalid layout: %+v", width, layout)
 		}
 	}
+}
+
+func TestMessageLayoutSurvivesGC(t *testing.T) {
+	now := time.Date(2026, time.December, 18, 15, 4, 0, 0, time.Local)
+	option := layoutOption(320)
+	defer option.Delete()
+
+	for i := 0; i < 64; i++ {
+		message := model.Message{
+			ChatJID: "123@s.whatsapp.net", Timestamp: now.Add(time.Duration(i) * time.Minute),
+			Kind: model.KindText, Body: strings.Repeat("incoming wrapped message ", 8),
+			QuoteID: "quoted", QuoteBody: "Original message", FromMe: i%2 == 0,
+		}
+		layout := layoutMessage(option, message, nil, now)
+		if layout.rowHeight <= 0 || layout.body.height <= 0 {
+			t.Fatalf("iteration %d: invalid layout: %+v", i, layout)
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+	runtime.GC()
+	runtime.Gosched()
 }
 
 func TestMessageLayoutTranslate(t *testing.T) {

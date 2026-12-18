@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"runtime"
 	"strings"
 	"time"
 
@@ -352,6 +353,8 @@ func layoutMessage(option *qt.QStyleOptionViewItem, message model.Message, previ
 	}
 	bounding := bodyMetrics.BoundingRect4(0, 0, textWidth, 10000, flags, bodyText)
 	bodyHeight := bounding.Height()
+	// BoundingRect4 installs a finalizer; clear it before explicit deletion.
+	runtime.SetFinalizer(bounding, nil)
 	bounding.Delete()
 	if bodyHeight < bodyMetrics.Height() {
 		bodyHeight = bodyMetrics.Height()
