@@ -38,3 +38,33 @@ jobs:
 
       - name: Build
         run: CGO_ENABLED=1 go build -trimpath -o /tmp/whatmessage ./cmd/whatmessage
+
+  ui:
+    name: Build and smoke-test native UI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Qt 6
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qt6-base-dev pkg-config g++
+
+      - name: Vet UI
+        run: go vet -tags ui ./...
+
+      - name: Build UI
+        run: CGO_ENABLED=1 go build -tags ui -trimpath -o /tmp/whatmessage-ui ./cmd/whatmessage-ui
+
+      - name: Smoke test UI
+        run: QT_QPA_PLATFORM=offscreen timeout 30s /tmp/whatmessage-ui --smoke-test
+
+      - name: Test UI state
+        run: go test -race -tags ui ./internal/ui/...

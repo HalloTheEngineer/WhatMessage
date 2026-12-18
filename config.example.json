@@ -1,4 +1,9 @@
 {
+  "ui": {
+    "enabled": false,
+    "markReadOnOpen": false,
+    "command": ""
+  },
   "notifications": {
     "showGroups": true,
     "ignoreMuted": true,

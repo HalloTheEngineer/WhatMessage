@@ -3,7 +3,8 @@
 [![CI](https://github.com/HalloTheEngineer/WhatMessage/actions/workflows/ci.yml/badge.svg)](https://github.com/HalloTheEngineer/WhatMessage/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Relay incoming WhatsApp messages to your KDE desktop notifications.
+Relay incoming WhatsApp messages to your KDE desktop notifications, with an
+optional native Qt 6 chat client.
 
 WhatMessage is a small Go service that links to WhatsApp as a companion device
 using [whatsmeow](https://github.com/tulir/whatsmeow). It runs as a **systemd
@@ -13,7 +14,8 @@ D-Bus, and supports:
 - native KDE notifications with sender/group names
 - profile pictures as notification images
 - mentions resolved to saved contact names
-- click-to-open in WhatsApp Web
+- click-to-open in the native UI or WhatsApp Web
+- optional native Qt 6 chat client (chat list, history, composer)
 - inline reply directly from the notification
 - group chats, media labels, quoted-message previews
 - muted chats and configurable ignore lists
@@ -27,6 +29,11 @@ There is no Docker component: the service talks to your session bus directly.
 - Go 1.26 or newer
 - `gcc` (the SQLite driver uses cgo)
 - A phone with WhatsApp
+
+For the optional native UI:
+
+- Qt 6 development files (`qt6-base-dev` on Debian/Ubuntu, `qt6-base` on Arch)
+- `pkg-config`
 
 ## Install
 
@@ -82,6 +89,68 @@ whatmessage version
 `whatmessage` lives in `~/.local/bin`, which may not be on `PATH`; use the full
 path if necessary.
 
+## Native UI (optional)
+
+WhatMessage can store messages locally and serve a native Qt 6 Widgets client.
+The daemon stays headless and Qt-free; only `whatmessage-ui` links Qt.
+
+### Enable
+
+The UI is **opt-in** because it stores message text locally. Edit
+`~/.config/whatmessage/config.json`:
+
+```json
+{
+  "ui": {
+    "enabled": true,
+    "markReadOnOpen": false,
+    "command": ""
+  }
+}
+```
+
+Then restart:
+
+```bash
+systemctl --user restart whatmessage
+whatmessage-ui
+```
+
+- `ui.enabled` — store messages in `~/.local/share/whatmessage/messages.db`
+  and start the local control API.
+- `ui.markReadOnOpen` — reserved; read receipts are not sent automatically.
+- `ui.command` — optional override for the `whatmessage-ui` binary path.
+
+### Behavior
+
+- Notification clicks open the chat in `whatmessage-ui`. If the UI is not
+  installed or fails to launch, the existing `wa.me` / WhatsApp Web fallback
+  is used.
+- The UI talks to the daemon over `$XDG_RUNTIME_DIR/whatmessage/control.sock`
+  (HTTP/JSON + SSE). The socket directory is `0700`, the socket `0600`; there
+  is no network listener.
+- Only one UI window runs. Launching `whatmessage-ui --chat <jid>` again
+  forwards the JID to the existing window and raises it.
+- The UI is launched via `systemd-run --user` so restarting the daemon does
+  not kill the window.
+
+### Privacy
+
+When `ui.enabled` is true, message bodies, sender names, chat metadata and
+timestamps are stored in `messages.db` (mode `0600`). Message bodies are
+still never written to the system journal. Set `ui.enabled` back to `false`
+to stop new storage; existing data stays until you delete `messages.db`.
+
+### Build from source
+
+```bash
+make build       # daemon only, no Qt required
+make build-ui    # native UI, requires Qt 6 dev files
+make test        # core tests
+make test-ui     # UI state tests + vet
+make smoke-ui    # offscreen window smoke test
+```
+
 ## Configuration
 
 The config is created on first run at `~/.config/whatmessage/config.json`.
@@ -104,6 +173,9 @@ Override it with `WHATMESSAGE_CONFIG=/path/to/config.json`.
 | `logLevel` | `"info"` | `debug`, `info`, `warn` or `error`. |
 | `startupSyncTimeoutSeconds` | `3` | Buffer notifications briefly after connecting so mute state is loaded. |
 | `keepaliveReconnectSeconds` | `90` | Force a reconnect after this many seconds of failed keepalive pings (30–600). |
+| `ui.enabled` | `false` | Store messages locally and enable the native UI control API. |
+| `ui.markReadOnOpen` | `false` | Reserved for automatic read receipts. |
+| `ui.command` | `""` | Override the `whatmessage-ui` binary path. |
 
 Message bodies are never written to the journal. Only chat names, counts and
 errors are logged.
@@ -159,6 +231,9 @@ connection state, keepalive failures, notification counts and the last error.
 | `~/.cache/whatmessage/whatsapp.png` | Bundled fallback icon |
 | `~/.cache/whatmessage/avatars/` | Cached profile pictures (7 days) |
 | `~/.cache/whatmessage/status.json` | Private runtime status snapshot |
+| `~/.local/share/whatmessage/messages.db` | Local message store (when `ui.enabled`) |
+| `$XDG_RUNTIME_DIR/whatmessage/control.sock` | Local control API socket |
+| `$XDG_RUNTIME_DIR/whatmessage/ui.sock` | Single-instance UI socket |
 | `~/.local/share/applications/whatmessage.desktop` | Plasma app identity |
 | `~/.local/share/icons/hicolor/256x256/apps/whatmessage.png` | Installed app icon |
 | `~/.config/systemd/user/whatmessage.service` | systemd user unit |

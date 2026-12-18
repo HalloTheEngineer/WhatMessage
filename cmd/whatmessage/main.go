@@ -17,9 +17,11 @@ import (
 
 	"github.com/HalloTheEngineer/WhatMessage/internal/assets"
 	"github.com/HalloTheEngineer/WhatMessage/internal/config"
+	"github.com/HalloTheEngineer/WhatMessage/internal/control"
 	"github.com/HalloTheEngineer/WhatMessage/internal/notify"
 	"github.com/HalloTheEngineer/WhatMessage/internal/sdnotify"
 	statusstore "github.com/HalloTheEngineer/WhatMessage/internal/status"
+	"github.com/HalloTheEngineer/WhatMessage/internal/store"
 	"github.com/HalloTheEngineer/WhatMessage/internal/wa"
 )
 
@@ -116,6 +118,25 @@ func runService(args []string) int {
 	}
 	client.SetNotifier(notifications)
 	client.SetStatus(statusStore)
+
+	// Optional native UI: local message storage + control API. Disabled by
+	// default so existing installs keep notification-only behavior.
+	if cfg.UI.Enabled {
+		messages, err := store.Open(ctx, paths.MessagesDB)
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to open message store")
+			return 1
+		}
+		defer messages.Close()
+		controlServer := control.New(messages, client, client)
+		client.SetMessageStore(messages, wa.NewUISink(controlServer))
+		go func() {
+			if err := controlServer.Serve(ctx, paths.ControlSocket()); err != nil {
+				logger.Error().Err(err).Msg("control API stopped")
+			}
+		}()
+		logger.Info().Str("socket", paths.ControlSocket()).Msg("native UI control API enabled")
+	}
 	notifications.SetStatus(statusStore)
 	notifications.SetReplyHandler(func(ctx context.Context, target notify.Target, text string) error {
 		return client.SendText(ctx, target.ChatJID, text)

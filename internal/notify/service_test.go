@@ -66,12 +66,3 @@ func TestAppIconIgnoresAvatar(t *testing.T) {
 		t.Fatalf("fallback appIcon() = %q", got)
 	}
 }
-
-func TestChatURL(t *testing.T) {
-	if got := chatURL(Target{Phone: "4912345"}); got != "https://wa.me/4912345" {
-		t.Fatalf("dm URL = %q", got)
-	}
-	if got := chatURL(Target{IsGroup: true, Phone: "4912345"}); got != "https://web.whatsapp.com/" {
-		t.Fatalf("group URL = %q", got)
-	}
-}

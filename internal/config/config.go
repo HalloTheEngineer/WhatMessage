@@ -23,8 +23,16 @@ type Notifications struct {
 	Urgency           string `json:"urgency"`
 }
 
+// UI controls the optional native desktop client and local message storage.
+type UI struct {
+	Enabled        bool   `json:"enabled"`
+	MarkReadOnOpen bool   `json:"markReadOnOpen"`
+	Command        string `json:"command"`
+}
+
 // Config is the on-disk configuration.
 type Config struct {
+	UI                        UI            `json:"ui"`
 	Notifications             Notifications `json:"notifications"`
 	PairingPhone              string        `json:"pairingPhone"`
 	IgnoreJIDs                []string      `json:"ignoreJids"`
@@ -45,11 +53,14 @@ type Paths struct {
 	AvatarDir  string
 	IconFile   string
 	StatusFile string
+	MessagesDB string
+	RuntimeDir string
 }
 
 // Defaults returns a config with every option set to its default value.
 func Defaults() Config {
 	return Config{
+		UI: UI{Enabled: false, MarkReadOnOpen: false, Command: ""},
 		Notifications: Notifications{
 			ShowGroups:        true,
 			IgnoreMuted:       true,
@@ -105,8 +116,23 @@ func ResolvePaths() (Paths, error) {
 		AvatarDir:  filepath.Join(cacheDir, "avatars"),
 		IconFile:   filepath.Join(cacheDir, "whatsapp.png"),
 		StatusFile: filepath.Join(cacheDir, "status.json"),
+		MessagesDB: filepath.Join(dataDir, "messages.db"),
+		RuntimeDir: runtimeDir(),
 	}, nil
 }
+
+func runtimeDir() string {
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, "whatmessage")
+	}
+	return filepath.Join(os.TempDir(), "whatmessage-"+fmt.Sprint(os.Getuid()))
+}
+
+// ControlSocket returns the daemon control API socket path.
+func (p Paths) ControlSocket() string { return filepath.Join(p.RuntimeDir, "control.sock") }
+
+// UISocket returns the single-instance UI socket path.
+func (p Paths) UISocket() string { return filepath.Join(p.RuntimeDir, "ui.sock") }
 
 // Ensure creates the directories needed at runtime.
 func (p Paths) Ensure() error {

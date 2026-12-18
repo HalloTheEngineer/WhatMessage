@@ -24,8 +24,10 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/HalloTheEngineer/WhatMessage/internal/config"
+	"github.com/HalloTheEngineer/WhatMessage/internal/model"
 	"github.com/HalloTheEngineer/WhatMessage/internal/notify"
 	statusstore "github.com/HalloTheEngineer/WhatMessage/internal/status"
+	"github.com/HalloTheEngineer/WhatMessage/internal/store"
 )
 
 // Notifier is the notification sink used by the WhatsApp client.
@@ -40,13 +42,16 @@ type groupNameEntry struct {
 
 // Client owns the whatsmeow connection and the message pipeline.
 type Client struct {
-	cfg    config.Config
-	log    zerolog.Logger
-	store  *sqlstore.Container
-	client *whatsmeow.Client
-	notify Notifier
-	status *statusstore.Store
-	avatar *avatarCache
+	cfg      config.Config
+	log      zerolog.Logger
+	store    *sqlstore.Container
+	client   *whatsmeow.Client
+	notify   Notifier
+	status   *statusstore.Store
+	avatar   *avatarCache
+	messages *store.Store
+	persist  *persistWorker
+	sink     MessageSink
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -116,6 +121,18 @@ func (c *Client) SetNotifier(n Notifier) {
 	c.notify = n
 }
 
+// SetMessageStore enables local message persistence for the native UI. When
+// store is nil the client behaves exactly as before: notifications only.
+func (c *Client) SetMessageStore(s *store.Store, sink MessageSink) {
+	c.messages = s
+	c.sink = sink
+	if s == nil {
+		c.persist = nil
+		return
+	}
+	c.persist = newPersistWorker(c, s, sink)
+}
+
 // SetStatus wires the status snapshot store.
 func (c *Client) SetStatus(s *statusstore.Store) {
 	c.status = s
@@ -135,6 +152,9 @@ func (c *Client) Run(ctx context.Context) error {
 	defer c.Close()
 
 	go c.worker()
+	if c.persist != nil {
+		c.persist.start(c.ctx)
+	}
 
 	if c.client.Store.ID == nil {
 		if err := c.pair(c.ctx); err != nil {
@@ -210,6 +230,19 @@ func (c *Client) Logout(ctx context.Context) error {
 	return nil
 }
 
+// IsConnected reports whether the WhatsApp session is currently connected.
+func (c *Client) IsConnected() bool {
+	return c.client != nil && c.client.IsConnected()
+}
+
+// Connection returns the current connection state for the control API.
+func (c *Client) Connection() model.Connection {
+	return model.Connection{
+		Connected: c.IsConnected(),
+		Paired:    c.client != nil && c.client.Store != nil && c.client.Store.ID != nil,
+	}
+}
+
 // SendText sends an inline-reply message back to a chat.
 func (c *Client) SendText(ctx context.Context, jidString, text string) error {
 	text = strings.TrimSpace(text)
@@ -223,8 +256,37 @@ func (c *Client) SendText(ctx context.Context, jidString, text string) error {
 	if err != nil {
 		return fmt.Errorf("parse chat JID: %w", err)
 	}
-	if _, err := c.client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(text)}); err != nil {
+	resp, err := c.client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(text)})
+	if err != nil {
 		return fmt.Errorf("send WhatsApp message: %w", err)
+	}
+	// Persist outgoing messages immediately so the UI shows them without
+	// waiting for a server echo. The event handler will upsert the same ID.
+	if c.persist != nil && resp.ID != "" {
+		now := time.Now().UTC()
+		msg := model.Message{
+			ChatJID:   jid.ToNonAD().String(),
+			ID:        resp.ID,
+			Timestamp: now,
+			FromMe:    true,
+			Kind:      model.KindText,
+			Body:      text,
+			Status:    model.StatusSent,
+			Read:      true,
+		}
+		if c.client.Store.ID != nil {
+			msg.SenderJID = c.client.Store.ID.ToNonAD().String()
+			msg.SenderName = c.client.Store.PushName
+		}
+		inserted, err := c.messages.UpsertMessage(ctx, msg)
+		if err != nil {
+			c.log.Warn().Err(err).Msg("failed to store outgoing message")
+		} else if c.sink != nil {
+			c.sink.MessageStored(ctx, msg, inserted)
+			if chat, found, err := c.messages.Chat(ctx, msg.ChatJID); err == nil && found {
+				c.sink.ChatStored(ctx, chat)
+			}
+		}
 	}
 	return nil
 }
@@ -363,7 +425,21 @@ func (c *Client) worker() {
 func (c *Client) handleEvent(evt any) {
 	switch v := evt.(type) {
 	case *events.Message:
-		c.enqueue(v)
+		if c.persist != nil && storable(v) {
+			c.persist.enqueue(v, false)
+		} else {
+			c.enqueue(v)
+		}
+	case *events.HistorySync:
+		if c.persist != nil {
+			go func() {
+				ctx, cancel := context.WithTimeout(c.ctx, 5*time.Minute)
+				defer cancel()
+				if err := c.persist.importHistory(ctx, v); err != nil {
+					c.log.Warn().Err(err).Msg("history import failed")
+				}
+			}()
+		}
 	case *events.Connected:
 		jid := ""
 		if c.client.Store.ID != nil {
@@ -417,6 +493,12 @@ func (c *Client) handleEvent(evt any) {
 	case *events.Picture:
 		c.avatar.Invalidate(v.JID)
 	}
+}
+
+// enqueueNotification queues an already-stored message for notification
+// filtering. Storage and notification eligibility are separate decisions.
+func (c *Client) enqueueNotification(evt *events.Message) {
+	c.enqueue(evt)
 }
 
 func (c *Client) enqueue(evt *events.Message) {

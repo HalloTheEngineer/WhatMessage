@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/HalloTheEngineer/WhatMessage/internal/config"
+	"github.com/HalloTheEngineer/WhatMessage/internal/open"
 	statusstore "github.com/HalloTheEngineer/WhatMessage/internal/status"
 )
 
@@ -404,7 +404,17 @@ func (s *Service) open(ctx context.Context, target Target) {
 	} else {
 		openCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		err = openChat(openCtx, s.cfg.OpenCommand, chatURL(target))
+		paths, pathErr := config.ResolvePaths()
+		if pathErr != nil {
+			err = pathErr
+		} else {
+			err = open.Chat(openCtx, s.cfg, paths, open.Target{
+				ChatJID:  target.ChatJID,
+				ChatName: target.ChatName,
+				Phone:    target.Phone,
+				IsGroup:  target.IsGroup,
+			})
+		}
 	}
 	if err != nil {
 		s.log.Error().Err(err).Str("chat", target.ChatName).Msg("failed to open chat")
@@ -420,45 +430,9 @@ func (s *Service) pruneLocked() {
 	}
 }
 
-func chatURL(target Target) string {
-	if target.IsGroup || target.Phone == "" {
-		return "https://web.whatsapp.com/"
-	}
-	return "https://wa.me/" + url.PathEscape(target.Phone)
-}
-
 func fileURI(path string) string {
 	u := url.URL{Scheme: "file", Path: path}
 	return u.String()
-}
-
-func openChat(ctx context.Context, configured, target string) error {
-	var candidates [][]string
-	if configured != "" && !strings.EqualFold(configured, "auto") {
-		fields := strings.Fields(configured)
-		if len(fields) == 0 {
-			return errors.New("openCommand is empty")
-		}
-		candidates = append(candidates, append(fields, target))
-	} else {
-		candidates = [][]string{
-			{"xdg-open", target},
-			{"kde-open6", target},
-			{"kde-open", target},
-			{"gio", "open", target},
-		}
-	}
-
-	var errs []string
-	for _, args := range candidates {
-		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-		if err := cmd.Run(); err == nil {
-			return nil
-		} else {
-			errs = append(errs, fmt.Sprintf("%s: %v", args[0], err))
-		}
-	}
-	return fmt.Errorf("no opener worked (%s)", strings.Join(errs, "; "))
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {

@@ -1,5 +1,6 @@
 # Build artifacts
 /whatmessage
+/whatmessage-ui
 /bin/
 /dist/
 *.test

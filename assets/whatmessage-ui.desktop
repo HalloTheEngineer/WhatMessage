@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=WhatMessage
+GenericName=WhatsApp Client
+Comment=Native WhatsApp chat client for WhatMessage
+Exec=whatmessage-ui %U
+Icon=whatmessage
+Terminal=false
+Categories=Network;InstantMessaging;
+Keywords=WhatsApp;chat;messages;
+StartupNotify=true
+StartupWMClass=whatmessage-ui
+MimeType=x-scheme-handler/whatmessage;
