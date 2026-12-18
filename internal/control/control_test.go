@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"net/http"
 	"testing"
 	"time"
 
@@ -61,7 +60,7 @@ func (f *fakeMessenger) SyncHistory(ctx context.Context, chat string, count int)
 func (f *fakeMessenger) CancelSync()       { f.cancelled++ }
 func (f *fakeMessenger) IsConnected() bool { return f.connected }
 
-func testServer(t *testing.T) (*Server, *store.Store, *fakeMessenger, string) {
+func testServer(t *testing.T, sources ...Messenger) (*Server, *store.Store, *fakeMessenger, string) {
 	t.Helper()
 	st, err := store.Open(context.Background(), t.TempDir()+"/messages.db")
 	if err != nil {
@@ -69,7 +68,11 @@ func testServer(t *testing.T) (*Server, *store.Store, *fakeMessenger, string) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	msg := &fakeMessenger{connected: true}
-	srv := New(st, msg, nil)
+	var messenger Messenger = msg
+	if len(sources) > 0 {
+		messenger = sources[0]
+	}
+	srv := New(st, messenger, nil)
 	socket := t.TempDir() + "/control.sock"
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -233,5 +236,3 @@ func TestSSERoundTrip(t *testing.T) {
 		t.Fatalf("type = %s", evt.Type)
 	}
 }
-
-var _ = http.StatusOK

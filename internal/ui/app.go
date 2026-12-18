@@ -26,35 +26,53 @@ type App struct {
 	convState *state.Conversation
 	chatModel *ChatModel
 	msgModel  *MessageModel
+	theme     *Theme
+	avatars   *AvatarCache
+
+	chatDelegate    *ChatDelegate
+	messageDelegate *MessageDelegate
 
 	window            *qt.QMainWindow
 	chatView          *qt.QListView
 	msgView           *qt.QListView
 	search            *qt.QLineEdit
-	composer          *qt.QPlainTextEdit
+	composer          *Composer
 	sendButton        *qt.QPushButton
 	cancelReplyButton *qt.QPushButton
 	syncButton        *qt.QPushButton
 	recentButton      *qt.QPushButton
 	olderButton       *qt.QPushButton
 	header            *qt.QLabel
+	headerSubtitle    *qt.QLabel
+	headerAvatar      *AvatarWidget
 	status            *qt.QLabel
 	replyBar          *qt.QLabel
 
-	mu             sync.Mutex
-	selected       string
-	openGeneration uint64
-	syncActive     bool
-	cancel         context.CancelFunc
-	ready          bool
+	mu               sync.Mutex
+	selected         string
+	openGeneration   uint64
+	syncActive       bool
+	cancel           context.CancelFunc
+	ready            bool
+	fixtureChat      *model.Chat
+	fixtureDark      *bool
+	fixtureAvatarJID string
+	fixtureAvatar    []byte
+	now              func() time.Time
 }
 
 // NewApp creates the UI application. Run must be called on the Qt main thread.
 func NewApp(socketPath string) *App {
+	var client *ipc.Client
+	if socketPath != "" {
+		client = ipc.NewClient(socketPath)
+	}
 	return &App{
-		client:    ipc.NewClient(socketPath),
+		client:    client,
+		avatars:   NewAvatarCache(client),
 		chatState: state.NewChatList(),
 		convState: state.NewConversation(),
+		now:       time.Now,
 	}
 }
 
@@ -67,14 +85,50 @@ func (a *App) Run(ctx context.Context, initialChat string) int {
 	a.msgModel = NewMessageModel(a.convState)
 	a.chatView.SetModel(a.chatModel.QAbstractItemModel)
 	a.msgView.SetModel(a.msgModel.QAbstractItemModel)
+	a.chatDelegate = NewChatDelegate(a.chatModel, a.theme, a.avatars, a.now)
+	a.messageDelegate = NewMessageDelegate(a.msgModel, a.theme, a.now)
+	a.chatView.SetItemDelegate(a.chatDelegate.QStyledItemDelegate.QAbstractItemDelegate)
+	a.msgView.SetItemDelegate(a.messageDelegate.QStyledItemDelegate.QAbstractItemDelegate)
+	a.avatars.SetOnChange(func() {
+		a.chatView.Viewport().Update()
+		a.headerAvatar.Update()
+	})
+	a.chatModel.OnModelReset(func() { a.scheduleVisibleAvatars() })
+	a.chatView.VerticalScrollBar().OnValueChanged(func(int) { a.scheduleVisibleAvatars() })
+	a.chatView.VerticalScrollBar().OnRangeChanged(func(int, int) { a.scheduleVisibleAvatars() })
+	a.chatView.OnResizeEvent(func(super func(*qt.QResizeEvent), event *qt.QResizeEvent) {
+		super(event)
+		a.scheduleVisibleAvatars()
+	})
 	a.wireSignals()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	a.cancel = cancel
-	go a.loadInitial(runCtx, initialChat)
-	go a.watchEvents(runCtx)
+	if a.client != nil {
+		go a.loadInitial(runCtx, initialChat)
+		go a.watchEvents(runCtx)
+	} else if a.fixtureChat != nil {
+		a.avatars.setFixtureImage(a.fixtureAvatarJID, a.fixtureAvatar)
+		a.showChatHeader(*a.fixtureChat)
+		a.olderButton.SetVisible(true)
+		a.sendButton.SetEnabled(false)
+		a.syncButton.SetEnabled(false)
+		a.recentButton.SetEnabled(false)
+		a.olderButton.SetEnabled(false)
+		a.status.SetText("Offline fixture · no network or sending")
+		for row, chat := range a.chatState.Chats() {
+			if chat.JID == a.fixtureChat.JID {
+				a.chatView.SetCurrentIndex(a.chatModel.IndexForRow(row))
+				break
+			}
+		}
+	}
 
 	a.window.Show()
+	if a.fixtureChat != nil {
+		mainthread.Start(func() { a.msgView.ScrollToBottom() })
+	}
+	a.scheduleVisibleAvatars()
 	a.ready = true
 	code := qt.QApplication_Exec()
 	a.Close()
@@ -84,83 +138,164 @@ func (a *App) Run(ctx context.Context, initialChat string) int {
 func (a *App) buildWindow() {
 	a.window = qt.NewQMainWindow2()
 	a.window.SetWindowTitle("WhatMessage")
-	a.window.Resize(1000, 700)
+	a.window.Resize(1100, 720)
+	a.window.SetMinimumSize2(800, 600)
+	if a.fixtureDark != nil {
+		a.theme = NewThemeMode(*a.fixtureDark)
+	} else {
+		a.theme = NewTheme(a.window.QWidget)
+	}
 
 	splitter := qt.NewQSplitter2()
 	a.window.SetCentralWidget(splitter.QWidget)
 
 	// Sidebar
 	sidebar := qt.NewQWidget2()
+	setObjectName(sidebar, "sidebar")
 	sidebarLayout := qt.NewQVBoxLayout2()
+	sidebarLayout.SetContentsMargins(0, 0, 0, 0)
+	sidebarLayout.SetSpacing(0)
 	sidebar.SetLayout(sidebarLayout.QLayout)
+	sidebarHeader := qt.NewQWidget2()
+	setObjectName(sidebarHeader, "sidebarHeader")
+	sidebarHeaderLayout := qt.NewQVBoxLayout2()
+	sidebarHeaderLayout.SetContentsMargins(12, 12, 12, 8)
+	sidebarHeaderLayout.SetSpacing(8)
+	sidebarHeader.SetLayout(sidebarHeaderLayout.QLayout)
+	sidebarTitle := qt.NewQLabel2()
+	setObjectName(sidebarTitle, "headerTitle")
+	sidebarTitle.SetText("Messages")
+	sidebarHeaderLayout.AddWidget(sidebarTitle.QWidget)
 	a.search = qt.NewQLineEdit2()
+	setObjectName(a.search, "searchInput")
 	a.search.SetPlaceholderText("Search conversations and contacts…")
 	a.search.SetAccessibleName("Search conversations and contacts")
-	sidebarLayout.AddWidget(a.search.QWidget)
+	a.search.SetClearButtonEnabled(true)
+	sidebarHeaderLayout.AddWidget(a.search.QWidget)
+	sidebarLayout.AddWidget(sidebarHeader)
 	a.chatView = qt.NewQListView2()
+	setObjectName(a.chatView, "chatView")
 	a.chatView.SetAccessibleName("Chat list")
 	a.chatView.SetEditTriggers(qt.QAbstractItemView__NoEditTriggers)
 	a.chatView.SetSelectionMode(qt.QAbstractItemView__SingleSelection)
+	a.chatView.SetUniformItemSizes(true)
+	a.chatView.SetSpacing(0)
 	sidebarLayout.AddWidget2(a.chatView.QWidget, 1)
+	syncFooter := qt.NewQWidget2()
+	syncFooterLayout := qt.NewQVBoxLayout2()
+	syncFooterLayout.SetContentsMargins(8, 4, 8, 8)
+	syncFooterLayout.SetSpacing(0)
+	syncFooter.SetLayout(syncFooterLayout.QLayout)
 	a.syncButton = qt.NewQPushButton2()
+	setObjectName(a.syncButton, "syncButton")
 	a.syncButton.SetText("Sync directory")
 	a.syncButton.SetAccessibleName("Sync saved contacts and groups without downloading messages")
-	sidebarLayout.AddWidget(a.syncButton.QWidget)
+	syncFooterLayout.AddWidget(a.syncButton.QWidget)
 	a.recentButton = qt.NewQPushButton2()
+	setObjectName(a.recentButton, "recentButton")
 	a.recentButton.SetText("Request recent metadata")
 	a.recentButton.SetAccessibleName("Request recent conversation metadata; phone support varies; downloads no messages")
 	a.recentButton.SetToolTip("Phone support varies. Directory search is not WhatsApp Web recency.")
-	sidebarLayout.AddWidget(a.recentButton.QWidget)
+	syncFooterLayout.AddWidget(a.recentButton.QWidget)
+	sidebarLayout.AddWidget(syncFooter)
 	splitter.AddWidget(sidebar)
 
 	// Conversation pane
 	pane := qt.NewQWidget2()
+	setObjectName(pane, "conversationPane")
 	paneLayout := qt.NewQVBoxLayout2()
+	paneLayout.SetContentsMargins(0, 0, 0, 0)
+	paneLayout.SetSpacing(0)
 	pane.SetLayout(paneLayout.QLayout)
+	headerWidget := qt.NewQWidget2()
+	setObjectName(headerWidget, "conversationHeader")
+	headerWidget.SetMinimumSize2(0, 64)
+	headerLayout := qt.NewQHBoxLayout2()
+	headerLayout.SetContentsMargins(12, 8, 12, 8)
+	headerLayout.SetSpacing(12)
+	headerWidget.SetLayout(headerLayout.QLayout)
+	a.headerAvatar = NewAvatarWidget(a.theme, a.avatars)
+	headerLayout.AddWidget(a.headerAvatar.QWidget)
+	headerTextLayout := qt.NewQVBoxLayout2()
+	headerTextLayout.SetContentsMargins(0, 0, 0, 0)
+	headerTextLayout.SetSpacing(2)
 	a.header = qt.NewQLabel2()
+	setObjectName(a.header, "headerTitle")
 	a.header.SetText("Select a chat")
 	a.header.SetAccessibleName("Conversation title")
-	paneLayout.AddWidget(a.header.QWidget)
-	a.msgView = qt.NewQListView2()
-	a.msgView.SetAccessibleName("Messages")
-	a.msgView.SetEditTriggers(qt.QAbstractItemView__NoEditTriggers)
-	a.msgView.SetSelectionMode(qt.QAbstractItemView__SingleSelection)
-	a.msgView.SetContextMenuPolicy(qt.CustomContextMenu)
-	paneLayout.AddWidget2(a.msgView.QWidget, 1)
+	headerTextLayout.AddWidget(a.header.QWidget)
+	a.headerSubtitle = qt.NewQLabel2()
+	setObjectName(a.headerSubtitle, "headerSubtitle")
+	a.headerSubtitle.SetText("Choose a conversation")
+	headerTextLayout.AddWidget(a.headerSubtitle.QWidget)
+	headerLayout.AddLayout2(headerTextLayout.QLayout, 1)
+	paneLayout.AddWidget(headerWidget)
 	a.olderButton = qt.NewQPushButton2()
+	setObjectName(a.olderButton, "olderButton")
 	a.olderButton.SetText("Load older messages")
 	a.olderButton.SetAccessibleName("Load older messages from WhatsApp")
 	a.olderButton.SetVisible(false)
 	paneLayout.AddWidget(a.olderButton.QWidget)
-	a.replyBar = qt.NewQLabel2()
-	a.replyBar.SetVisible(false)
-	paneLayout.AddWidget(a.replyBar.QWidget)
+	a.msgView = qt.NewQListView2()
+	setObjectName(a.msgView, "messageView")
+	a.msgView.SetAccessibleName("Messages")
+	a.msgView.SetEditTriggers(qt.QAbstractItemView__NoEditTriggers)
+	a.msgView.SetSelectionMode(qt.QAbstractItemView__SingleSelection)
+	a.msgView.SetContextMenuPolicy(qt.CustomContextMenu)
+	a.msgView.SetUniformItemSizes(false)
+	a.msgView.SetWordWrap(true)
+	a.msgView.SetSpacing(0)
+	a.msgView.SetVerticalScrollMode(qt.QAbstractItemView__ScrollPerPixel)
+	paneLayout.AddWidget2(a.msgView.QWidget, 1)
 
-	composerRow := qt.NewQWidget2()
-	composerLayout := qt.NewQHBoxLayout2()
-	composerRow.SetLayout(composerLayout.QLayout)
-	a.composer = qt.NewQPlainTextEdit2()
-	a.composer.SetPlaceholderText("Message")
-	a.composer.SetAccessibleName("Message composer")
-	a.composer.SetMaximumHeight(90)
-	composerLayout.AddWidget2(a.composer.QWidget, 1)
+	replyRow := qt.NewQWidget2()
+	replyLayout := qt.NewQHBoxLayout2()
+	replyLayout.SetContentsMargins(12, 6, 12, 0)
+	replyLayout.SetSpacing(8)
+	replyRow.SetLayout(replyLayout.QLayout)
+	a.replyBar = qt.NewQLabel2()
+	setObjectName(a.replyBar, "replyBar")
+	a.replyBar.SetWordWrap(true)
+	a.replyBar.SetVisible(false)
+	replyLayout.AddWidget2(a.replyBar.QWidget, 1)
 	a.cancelReplyButton = qt.NewQPushButton2()
-	a.cancelReplyButton.SetText("Cancel reply")
+	setObjectName(a.cancelReplyButton, "cancelReplyButton")
+	a.cancelReplyButton.SetText("Cancel")
 	a.cancelReplyButton.SetAccessibleName("Cancel quoted reply")
 	a.cancelReplyButton.SetVisible(false)
-	composerLayout.AddWidget(a.cancelReplyButton.QWidget)
+	replyLayout.AddWidget(a.cancelReplyButton.QWidget)
+	paneLayout.AddWidget(replyRow)
+
+	composerRow := qt.NewQWidget2()
+	composerRow.SetContentsMargins(12, 8, 12, 4)
+	composerLayout := qt.NewQHBoxLayout2()
+	composerLayout.SetContentsMargins(0, 0, 0, 0)
+	composerLayout.SetSpacing(8)
+	composerRow.SetLayout(composerLayout.QLayout)
+	a.composer = NewComposer(a.sendCurrent)
+	setObjectName(a.composer, "composer")
+	a.composer.SetPlaceholderText("Message")
+	a.composer.SetAccessibleName("Message composer; Enter sends and Shift+Enter adds a newline")
+	a.composer.SetMinimumSize2(0, 48)
+	a.composer.SetMaximumHeight(90)
+	composerLayout.AddWidget2(a.composer.QWidget, 1)
 	a.sendButton = qt.NewQPushButton2()
+	setObjectName(a.sendButton, "sendButton")
 	a.sendButton.SetText("Send")
 	a.sendButton.SetAccessibleName("Send message")
+	a.sendButton.SetMinimumSize2(72, 40)
 	composerLayout.AddWidget(a.sendButton.QWidget)
 	paneLayout.AddWidget(composerRow)
 
 	a.status = qt.NewQLabel2()
+	setObjectName(a.status, "statusLabel")
 	a.status.SetText("")
 	a.status.SetWordWrap(true)
+	a.status.SetContentsMargins(12, 4, 12, 8)
 	paneLayout.AddWidget(a.status.QWidget)
 	splitter.AddWidget(pane)
-	splitter.SetSizes([]int{300, 700})
+	splitter.SetSizes([]int{340, 760})
+	a.window.SetStyleSheet(a.theme.StyleSheet())
 }
 
 func (a *App) wireSignals() {
@@ -170,7 +305,7 @@ func (a *App) wireSignals() {
 	})
 	a.chatView.OnClicked(func(index *qt.QModelIndex) {
 		chat, ok := a.chatModel.ChatAt(index.Row())
-		if ok {
+		if ok && a.client != nil {
 			go a.openChat(context.Background(), chat.JID)
 		}
 	})
@@ -225,45 +360,68 @@ func (a *App) refreshChats(ctx context.Context) error {
 }
 
 func (a *App) openChat(ctx context.Context, jid string) error {
+	requestedJID := jid
 	a.mu.Lock()
-	a.selected = jid
+	a.selected = requestedJID
 	a.openGeneration++
 	generation := a.openGeneration
-	a.convState.Open(jid)
+	a.convState.Open(requestedJID)
 	a.mu.Unlock()
 	mainthread.Start(func() {
+		if !a.isCurrentOpen(generation, requestedJID) {
+			return
+		}
 		a.setReply(nil)
 		a.header.SetText("Loading…")
+		a.headerSubtitle.SetText("Opening conversation")
+		chat, found := a.chatState.Get(requestedJID)
+		if !found {
+			chat = model.Chat{JID: requestedJID, Name: requestedJID, IsConversation: true}
+		}
+		a.headerAvatar.SetChat(chat.JID, chat.Name)
+		a.avatars.Prefetch([]string{chat.JID})
 		a.olderButton.SetVisible(true)
 	})
-	page, err := a.client.Messages(ctx, jid, "", 50)
+	page, err := a.client.Messages(ctx, requestedJID, "", 50)
 	if err != nil {
+		if !a.isCurrentOpen(generation, requestedJID) {
+			return nil
+		}
 		return err
 	}
 	a.mu.Lock()
-	stale := generation != a.openGeneration || a.selected != jid
+	stale := generation != a.openGeneration || a.selected != requestedJID
 	if stale {
 		a.mu.Unlock()
 		return nil
 	}
-	if page.ChatJID != "" && page.ChatJID != jid {
-		jid = page.ChatJID
-		a.selected = jid
-		a.convState.Open(jid)
+	canonicalJID := requestedJID
+	if page.ChatJID != "" && page.ChatJID != requestedJID {
+		canonicalJID = page.ChatJID
+		a.selected = canonicalJID
+		a.convState.Open(canonicalJID)
 	}
 	a.convState.SetPage(page)
-	chat, _ := a.chatState.Get(jid)
+	chat, _ := a.chatState.Get(canonicalJID)
 	a.mu.Unlock()
-	name := chat.Name
-	if name == "" {
-		name = jid
+	if chat.JID == "" {
+		chat = model.Chat{JID: canonicalJID, Name: canonicalJID, IsConversation: true}
 	}
 	mainthread.Start(func() {
+		if !a.isCurrentOpen(generation, canonicalJID) {
+			return
+		}
 		a.msgModel.Refresh()
-		a.header.SetText(name)
+		a.showChatHeader(chat)
 		a.msgView.ScrollToBottom()
 	})
 	return nil
+}
+
+func (a *App) isCurrentOpen(generation uint64, jid string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return generation == a.openGeneration && a.selected == jid
 }
 
 func (a *App) beginSyncUI() bool {
@@ -313,6 +471,9 @@ func (a *App) cancelActiveSync() {
 }
 
 func (a *App) syncRecent() {
+	if a.client == nil {
+		return
+	}
 	a.mu.Lock()
 	active := a.syncActive
 	a.mu.Unlock()
@@ -334,6 +495,9 @@ func (a *App) syncRecent() {
 }
 
 func (a *App) syncDirectory() {
+	if a.client == nil {
+		return
+	}
 	a.mu.Lock()
 	active := a.syncActive
 	a.mu.Unlock()
@@ -351,6 +515,9 @@ func (a *App) syncDirectory() {
 }
 
 func (a *App) loadOlder() {
+	if a.client == nil {
+		return
+	}
 	a.mu.Lock()
 	jid := a.selected
 	a.mu.Unlock()
@@ -444,20 +611,16 @@ func (a *App) setReply(msg *model.Message) {
 	if name == "" {
 		name = "message"
 	}
-	body := strings.Join(strings.Fields(msg.Body), " ")
-	if body == "" {
-		body = string(msg.Kind)
-	}
-	runes := []rune(body)
-	if len(runes) > 80 {
-		body = string(runes[:79]) + "…"
-	}
+	body := ellipsizeRunes(messagePreview(*msg), 80)
 	a.replyBar.SetText(fmt.Sprintf("Reply to %s: %s", name, body))
 	a.replyBar.SetVisible(true)
 	a.cancelReplyButton.SetVisible(true)
 }
 
 func (a *App) sendCurrent() {
+	if a.client == nil {
+		return
+	}
 	a.mu.Lock()
 	jid := a.selected
 	a.mu.Unlock()
@@ -465,7 +628,7 @@ func (a *App) sendCurrent() {
 		return
 	}
 	text := a.composer.ToPlainText()
-	if text == "" {
+	if strings.TrimSpace(text) == "" {
 		return
 	}
 	reply := a.convState.Reply()
@@ -616,6 +779,28 @@ func (a *App) OpenChatExternal(jid string) {
 	}()
 }
 
+// SaveScreenshot captures the window on the Qt thread. It is used by the
+// deterministic offscreen fixture mode.
+func (a *App) SaveScreenshot(path string) error {
+	var err error
+	mainthread.Wait(func() {
+		if a.window == nil {
+			err = fmt.Errorf("window is not initialized")
+			return
+		}
+		pixmap := a.window.Grab()
+		defer deletePixmap(pixmap)
+		if pixmap.IsNull() {
+			err = fmt.Errorf("could not capture window")
+			return
+		}
+		if !pixmap.Save(path) {
+			err = fmt.Errorf("could not save screenshot to %s", path)
+		}
+	})
+	return err
+}
+
 // Quit asks the Qt event loop to exit. Safe to call from any goroutine.
 func (a *App) Quit() {
 	mainthread.Start(func() { qt.QCoreApplication_Quit() })
@@ -626,4 +811,5 @@ func (a *App) Close() {
 	if a.cancel != nil {
 		a.cancel()
 	}
+	a.avatars.Close()
 }

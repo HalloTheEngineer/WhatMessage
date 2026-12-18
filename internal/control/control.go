@@ -32,6 +32,12 @@ type Messenger interface {
 	IsConnected() bool
 }
 
+// AvatarSource is implemented by messengers that can serve cached profile
+// pictures. It is optional so headless and test messengers remain small.
+type AvatarSource interface {
+	Avatar(ctx context.Context, jid string) (data []byte, contentType string, found bool, err error)
+}
+
 // ConnectionSource reports the current WhatsApp connection state.
 type ConnectionSource interface {
 	Connection() model.Connection
@@ -93,6 +99,7 @@ func (s *Server) Serve(ctx context.Context, socketPath string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("GET /v1/chats", s.handleChats)
+	mux.HandleFunc("GET /v1/avatar", s.handleAvatar)
 	mux.HandleFunc("GET /v1/messages", s.handleMessages)
 	mux.HandleFunc("POST /v1/messages", s.handleSend)
 	mux.HandleFunc("POST /v1/read", s.handleRead)
@@ -133,6 +140,44 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		conn.Paired = true
 	}
 	writeJSON(w, http.StatusOK, ipc.Health{APIVersion: ipc.APIVersion, Connection: conn})
+}
+
+func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
+	raw := strings.TrimSpace(r.URL.Query().Get("chat"))
+	if raw == "" {
+		writeError(w, http.StatusBadRequest, "invalid_query", "chat is required")
+		return
+	}
+	source, ok := s.messenger.(AvatarSource)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "avatars are not available")
+		return
+	}
+	data, contentType, found, err := source.Avatar(r.Context(), raw)
+	if errors.Is(err, model.ErrInvalidChatJID) {
+		writeError(w, http.StatusBadRequest, "invalid_query", "invalid chat JID")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "avatar_error", "could not load avatar")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "avatar not found")
+		return
+	}
+	detectedType := http.DetectContentType(data)
+	if len(data) == 0 || len(data) > model.MaxAvatarBytes ||
+		!strings.HasPrefix(contentType, "image/") || !strings.HasPrefix(detectedType, "image/") {
+		writeError(w, http.StatusBadGateway, "avatar_error", "invalid avatar response")
+		return
+	}
+	w.Header().Set("Content-Type", detectedType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleChats(w http.ResponseWriter, r *http.Request) {

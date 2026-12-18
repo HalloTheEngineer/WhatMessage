@@ -8,6 +8,19 @@ import (
 	"github.com/HalloTheEngineer/WhatMessage/internal/model"
 )
 
+func TestIsCurrentOpenRejectsStaleSelections(t *testing.T) {
+	app := &App{selected: "new@s.whatsapp.net", openGeneration: 2}
+	if app.isCurrentOpen(1, "new@s.whatsapp.net") {
+		t.Fatal("accepted an old generation")
+	}
+	if app.isCurrentOpen(2, "old@s.whatsapp.net") {
+		t.Fatal("accepted an old chat")
+	}
+	if !app.isCurrentOpen(2, "new@s.whatsapp.net") {
+		t.Fatal("rejected the current chat")
+	}
+}
+
 func TestSyncFailureText(t *testing.T) {
 	tests := []struct {
 		name    string

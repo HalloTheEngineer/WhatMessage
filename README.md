@@ -134,6 +134,22 @@ whatmessage-ui
 - The UI is launched via `systemd-run --user` so restarting the daemon does
   not kill the window.
 
+### Visuals, photos, and composer
+
+- The native client uses a WhatsApp-inspired light/dark palette, custom chat
+  rows, message bubbles, day separators, quoted-message previews, delivery
+  states, and a subtle original transcript wallpaper. It follows the desktop's
+  light or dark window color.
+- Profile photos load lazily only for visible sidebar rows and the selected
+  chat header. Missing or failed photos use deterministic initials; painting a
+  row never performs network or IPC work. The UI cache is bounded and late
+  responses are keyed by JID so they cannot replace a newer selection.
+- The daemon serves one photo at a time as `GET /v1/avatar?chat=<jid>` over the
+  same Unix socket. It returns image bytes or `404`, validates a 2 MiB limit,
+  and keeps WhatsApp and the on-disk avatar cache behind the daemon. There is
+  no bulk avatar endpoint and no TCP listener.
+- **Enter** sends the composer text; **Shift+Enter** inserts a newline.
+
 ### Chat sync and quoted replies
 
 - The main list contains actual conversations only. Searching also includes
@@ -165,7 +181,8 @@ The local API exposes these operations as `POST /v1/sync/recent` with
 (no parameters), `POST /v1/sync/history` with `{"chat": "<jid>", "count": 50}`
 (`count` is 1–50), and `DELETE /v1/sync` to cancel. `GET /v1/chats` returns
 conversations by default; `GET /v1/chats?includeDirectory=true` also returns
-directory entries for search. `GET /v1/events` reports sync lifecycle as `sync`
+directory entries for search. `GET /v1/avatar?chat=<jid>` returns one profile
+image or `404`. `GET /v1/events` reports sync lifecycle as `sync`
 SSE events. `POST /v1/messages` accepts an optional `replyTo` message ID for a
 quoted reply.
 
@@ -183,8 +200,16 @@ to stop new storage; existing data stays until you delete `messages.db`.
 make build       # daemon only, no Qt required
 make build-ui    # native UI, requires Qt 6 dev files
 make test        # core tests
-make test-ui     # UI state tests + vet
-make smoke-ui    # offscreen window smoke test
+make test-ui     # UI state, formatting, delegate, and avatar tests + vet
+make smoke-ui    # light and dark offline fixture smoke tests
+```
+
+The fixture mode uses fixed in-memory data, never connects to the daemon, and
+cannot send messages. To inspect both palettes:
+
+```bash
+QT_QPA_PLATFORM=offscreen ./whatmessage-ui --smoke-test --capture /tmp/whatmessage-light.png
+QT_QPA_PLATFORM=offscreen ./whatmessage-ui --smoke-test --dark --capture /tmp/whatmessage-dark.png
 ```
 
 ## Configuration

@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/HalloTheEngineer/WhatMessage/internal/model"
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
@@ -21,7 +23,7 @@ import (
 const (
 	avatarTTL     = 7 * 24 * time.Hour
 	noAvatarTTL   = 12 * time.Hour
-	maxAvatarSize = 2 << 20
+	maxAvatarSize = model.MaxAvatarBytes
 )
 
 type avatarCache struct {
@@ -39,6 +41,50 @@ func newAvatarCache(dir string, log zerolog.Logger, client *whatsmeow.Client) *a
 		client: client,
 		http:   &http.Client{Timeout: 8 * time.Second},
 	}
+}
+
+// Avatar returns a profile picture for the control API. Local chat identifiers
+// remain canonical while the profile request uses the preferred protocol JID.
+func (c *Client) Avatar(ctx context.Context, raw string) ([]byte, string, bool, error) {
+	jid, err := types.ParseJID(strings.TrimSpace(raw))
+	if err != nil || jid.IsEmpty() || jid.User == "" {
+		return nil, "", false, model.ErrInvalidChatJID
+	}
+	if jid == types.StatusBroadcastJID || jid.Server == types.BroadcastServer || jid.Server == types.NewsletterServer {
+		return nil, "", false, nil
+	}
+	switch jid.Server {
+	case types.DefaultUserServer, types.LegacyUserServer, types.HiddenUserServer, types.GroupServer:
+	default:
+		return nil, "", false, model.ErrInvalidChatJID
+	}
+	if c.avatar == nil {
+		return nil, "", false, nil
+	}
+	path := c.avatar.Path(ctx, c.protocolJID(ctx, jid))
+	if path == "" {
+		return nil, "", false, nil
+	}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", false, nil
+	}
+	if err != nil {
+		return nil, "", false, fmt.Errorf("open avatar: %w", err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxAvatarSize+1))
+	if err != nil {
+		return nil, "", false, fmt.Errorf("read avatar: %w", err)
+	}
+	if len(data) == 0 || len(data) > maxAvatarSize {
+		return nil, "", false, fmt.Errorf("invalid avatar size")
+	}
+	contentType := http.DetectContentType(data)
+	if !strings.HasPrefix(contentType, "image/") {
+		return nil, "", false, fmt.Errorf("invalid avatar content")
+	}
+	return data, contentType, true, nil
 }
 
 // Path returns a cached profile picture path, fetching it if needed.

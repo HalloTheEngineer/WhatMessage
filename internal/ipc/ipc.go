@@ -22,6 +22,9 @@ import (
 // APIVersion is the current control API version.
 const APIVersion = 1
 
+// ErrAvatarNotFound indicates that the initials fallback should be used.
+var ErrAvatarNotFound = errors.New("avatar not found")
+
 // Error is a stable API error response.
 type Error struct {
 	Code    string `json:"code"`
@@ -133,6 +136,42 @@ func (c *Client) chats(ctx context.Context, query string, archived *bool, limit,
 	var out ChatsResponse
 	err := c.get(ctx, "/v1/chats", q, &out)
 	return out.Chats, err
+}
+
+// Avatar fetches one profile picture without exposing its cache path.
+func (c *Client) Avatar(ctx context.Context, jid string) ([]byte, string, error) {
+	q := url.Values{"chat": []string{jid}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/avatar?"+q.Encode(), nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, "", fmt.Errorf("avatar request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, "", ErrAvatarNotFound
+	}
+	if resp.StatusCode >= 400 {
+		var apiErr ErrorResponse
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&apiErr); err == nil && apiErr.Error.Code != "" {
+			return nil, "", &apiErr.Error
+		}
+		return nil, "", fmt.Errorf("avatar request: HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, model.MaxAvatarBytes+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("read avatar: %w", err)
+	}
+	if len(data) == 0 || len(data) > model.MaxAvatarBytes {
+		return nil, "", fmt.Errorf("invalid avatar size")
+	}
+	contentType := http.DetectContentType(data)
+	if !strings.HasPrefix(contentType, "image/") {
+		return nil, "", fmt.Errorf("invalid avatar content")
+	}
+	return data, contentType, nil
 }
 
 // Messages fetches one page of messages.

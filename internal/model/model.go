@@ -8,6 +8,12 @@ import (
 	"time"
 )
 
+// MaxAvatarBytes bounds profile pictures served to the native UI.
+const MaxAvatarBytes = 2 << 20
+
+// ErrInvalidChatJID reports a malformed chat identifier.
+var ErrInvalidChatJID = errors.New("invalid chat JID")
+
 // Kind describes the display category of a message.
 type Kind string
 

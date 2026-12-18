@@ -33,7 +33,7 @@ func NewChatModel(st *state.ChatList) *ChatModel {
 	m := &ChatModel{QAbstractListModel: qt.NewQAbstractListModel(), state: st}
 	m.refresh()
 	m.OnRowCount(func(parent *qt.QModelIndex) int {
-		if parent.IsValid() {
+		if parent != nil && parent.IsValid() {
 			return 0
 		}
 		m.mu.RLock()
@@ -87,6 +87,21 @@ func (m *ChatModel) refresh() {
 	m.mu.Unlock()
 }
 
+// IndexForRow returns a top-level index using an explicit invalid parent.
+// miqt's C++ binding does not accept a nil QModelIndex pointer.
+func (m *ChatModel) IndexForRow(row int) *qt.QModelIndex {
+	parent := qt.NewQModelIndex()
+	defer parent.Delete()
+	return m.QAbstractListModel.Index(row, 0, parent)
+}
+
+// RowCount returns the current row count.
+func (m *ChatModel) RowCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.items)
+}
+
 // ChatAt returns the chat for a model row.
 func (m *ChatModel) ChatAt(row int) (model.Chat, bool) {
 	m.mu.RLock()
@@ -110,7 +125,7 @@ func NewMessageModel(st *state.Conversation) *MessageModel {
 	m := &MessageModel{QAbstractListModel: qt.NewQAbstractListModel(), state: st}
 	m.refresh()
 	m.OnRowCount(func(parent *qt.QModelIndex) int {
-		if parent.IsValid() {
+		if parent != nil && parent.IsValid() {
 			return 0
 		}
 		m.mu.RLock()
@@ -131,6 +146,15 @@ func NewMessageModel(st *state.Conversation) *MessageModel {
 		switch qt.ItemDataRole(role) {
 		case qt.DisplayRole:
 			return qt.NewQVariant14(msg.Body)
+		case qt.ToolTipRole:
+			detail := formatMessageTimestamp(msg.Timestamp)
+			if status := statusDescription(msg); status != "" {
+				if detail != "" {
+					detail += " · "
+				}
+				detail += status
+			}
+			return qt.NewQVariant14(detail)
 		case qt.UserRole:
 			return qt.NewQVariant14(msg.ID)
 		case qt.UserRole + 1:

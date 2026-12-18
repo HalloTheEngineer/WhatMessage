@@ -35,7 +35,9 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("whatmessage-ui", flag.ContinueOnError)
 	chat := fs.String("chat", "", "open this chat JID")
-	smoke := fs.Bool("smoke-test", false, "create the window offscreen and exit")
+	smoke := fs.Bool("smoke-test", false, "render an offline fixture offscreen and exit")
+	dark := fs.Bool("dark", false, "use the dark palette with --smoke-test")
+	capture := fs.String("capture", "", "save the offline fixture window to this PNG path")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -43,6 +45,10 @@ func run(args []string) int {
 	if *showVersion {
 		fmt.Println(version)
 		return 0
+	}
+	if *capture != "" && !*smoke {
+		fmt.Fprintln(os.Stderr, "--capture requires --smoke-test")
+		return 2
 	}
 
 	paths, err := config.ResolvePaths()
@@ -76,14 +82,26 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	app := ui.NewApp(paths.ControlSocket())
+	var app *ui.App
+	if *smoke {
+		app = ui.NewFixtureApp(*dark)
+	} else {
+		app = ui.NewApp(paths.ControlSocket())
+	}
 	defer app.Close()
 
+	var smokeResult chan error
 	if *smoke {
-		// Offscreen smoke test: build the window, then quit the Qt loop.
+		// Offscreen smoke test: render the fixture, optionally capture it, then quit.
 		os.Setenv("QT_QPA_PLATFORM", "offscreen")
+		smokeResult = make(chan error, 1)
 		go func() {
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(750 * time.Millisecond)
+			var err error
+			if *capture != "" {
+				err = app.SaveScreenshot(*capture)
+			}
+			smokeResult <- err
 			app.Quit()
 		}()
 	}
@@ -91,7 +109,14 @@ func run(args []string) int {
 	if listener != nil {
 		go acceptForwarded(listener, app)
 	}
-	return app.Run(ctx, *chat)
+	code := app.Run(ctx, *chat)
+	if smokeResult != nil {
+		if err := <-smokeResult; err != nil {
+			fmt.Fprintf(os.Stderr, "smoke test: %v\n", err)
+			return 1
+		}
+	}
+	return code
 }
 
 // forwardToExisting tries to send the chat JID to a running UI instance.

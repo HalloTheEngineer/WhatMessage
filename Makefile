@@ -20,6 +20,7 @@ vet:
 
 smoke-ui: build-ui
 	QT_QPA_PLATFORM=offscreen timeout 30s ./whatmessage-ui --smoke-test
+	QT_QPA_PLATFORM=offscreen timeout 30s ./whatmessage-ui --smoke-test --dark
 
 install:
 	./scripts/install.sh
