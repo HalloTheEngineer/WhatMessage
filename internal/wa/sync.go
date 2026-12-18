@@ -188,11 +188,9 @@ func (c *Client) runDirectorySync(ctx context.Context, generation uint64) {
 		c.directorySyncFailed(ctx, generation, fmt.Errorf("store directory: %w", err))
 		return
 	}
-	if c.sink != nil {
-		for _, chat := range stored {
-			c.sink.ChatStored(ctx, chat)
-		}
-	}
+	// Do not emit one event per directory row. A bulk event stream can drop
+	// slow SSE subscribers before the completion event; the UI refreshes the
+	// complete, paginated chat list when it receives that event.
 
 	c.syncMu.Lock()
 	if c.syncActive == nil || c.syncGeneration != generation {
